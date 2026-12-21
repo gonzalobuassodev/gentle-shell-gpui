@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::shared::language;
-use gentle_core::pane_split::SplitPlan;
+use gentle_core::pane_split::{SplitKind, SplitPlan};
 
 impl Workspace {
     /// Puts a freshly built file, diff or history pane in the current tab: it
@@ -150,23 +150,51 @@ impl Workspace {
         }
     }
 
+    /// Where another machine's terminal runs when `pane` shows one: the
+    /// machine's key and the folder that machine lists for that shell, else
+    /// none.
+    fn relay_terminal_site(
+        &self,
+        pane: &Pane,
+        cx: &App,
+    ) -> Option<gentle_core::pane_split::RemoteSite> {
+        use crate::features::remote;
+        use gentle_core::pane_split::RemoteSite;
+        let view = pane.terminal_view()?;
+        let view = view.read(cx);
+        let machine = view.relay_machine()?;
+        let folder = remote::terminal_machine(machine, &view.title(), cx)
+            .ok()
+            .and_then(|listed| {
+                listed
+                    .terminals
+                    .iter()
+                    .flatten()
+                    .find(|info| view.follows_terminal(machine, &info.terminal))
+                    .map(|info| info.cwd.clone())
+            });
+        Some(RemoteSite {
+            machine: machine.to_owned(),
+            folder,
+        })
+    }
+
     /// What `pane` is, as far as what a split beside it opens goes
     /// ([`gentle_core::pane_split::plan`]).
     fn split_facts(&self, pane: &Pane, cx: &App) -> gentle_core::pane_split::SplitFacts {
         use crate::features::remote;
-        use gentle_core::pane_split::{RemoteSession, SplitFacts};
+        use gentle_core::pane_split::{RemoteSite, SplitFacts};
+        let remote_terminal = self.relay_terminal_site(pane, cx);
         SplitFacts {
             kind: split_kind(pane.item.kind),
             cwd: self.pane_cwd(pane, cx),
             file: pane.path.clone(),
-            remote_terminal: pane
-                .terminal_view()
-                .is_some_and(|view| view.read(cx).is_remote()),
-            remote_file: pane.machine_folder(cx).is_some(),
+            remote_file: pane.machine_folder(cx).is_some() && remote_terminal.is_none(),
+            remote_terminal,
             remote_session: pane.session.as_ref().and_then(|session| {
                 let session = session.read(cx);
                 let at = session.remote_session()?;
-                Some(RemoteSession {
+                Some(RemoteSite {
                     machine: at.machine.clone(),
                     folder: remote::session_cwd(at, cx)
                         .map(|cwd| cwd.to_string_lossy().into_owned()),
@@ -647,6 +675,47 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.show_relay_terminal_in(
+            machine,
+            title,
+            connection,
+            RelayTerminalPlace::Beside(beside),
+            window,
+            cx,
+        );
+    }
+
+    /// [`Self::show_relay_terminal`] with the pane `place`d beside the pane
+    /// of the split that opened it, on the side asked for, instead of along
+    /// the side tiling picks.
+    fn show_relay_terminal_placed(
+        &mut self,
+        machine: String,
+        title: SharedString,
+        connection: crate::features::remote::RelayTerminal,
+        place: SplitPlace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_relay_terminal_in(
+            machine,
+            title,
+            connection,
+            RelayTerminalPlace::Split(place),
+            window,
+            cx,
+        );
+    }
+
+    fn show_relay_terminal_in(
+        &mut self,
+        machine: String,
+        title: SharedString,
+        connection: crate::features::remote::RelayTerminal,
+        placement: RelayTerminalPlace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         use crate::features::terminal::{TerminalEvent, TerminalView};
         let existing = self.relay_terminal_pane(&machine, connection.id(), cx);
         if let Some((id, terminal)) = existing
@@ -716,21 +785,35 @@ impl Workspace {
             self.reveal_pane(id, window, cx);
             return;
         }
-        // Beside a pane of the shown tab, along the side `tile` picks.
-        let beside = beside.filter(|pane| self.tab().is_some_and(|tab| tab.state.contains(pane)));
-        let axis = beside.and_then(|pane| {
-            match self
-                .pane_sizes(window)
-                .into_iter()
-                .find(|(id, ..)| *id == pane)
-            {
-                Some((_, w, h)) => tile_axis(w, h),
-                None => Some(SplitAxis::Horizontal),
+        match placement {
+            // A split places it on the side it asked for, else in a tab of
+            // its own when that pane is gone or has no room.
+            RelayTerminalPlace::Split(place) => {
+                if self.has_split_room(place.pane, place.axis, window) {
+                    self.split_built_pane(place.pane, id, place.axis, place.before, window, cx);
+                } else {
+                    self.push_pane_tab(id, window, cx);
+                }
             }
-        });
-        match beside.zip(axis) {
-            Some((pane, axis)) => self.split_built_pane(pane, id, axis, false, window, cx),
-            None => self.push_pane_tab(id, window, cx),
+            // Beside a pane of the shown tab, along the side `tile` picks.
+            RelayTerminalPlace::Beside(beside) => {
+                let beside =
+                    beside.filter(|pane| self.tab().is_some_and(|tab| tab.state.contains(pane)));
+                let axis = beside.and_then(|pane| {
+                    match self
+                        .pane_sizes(window)
+                        .into_iter()
+                        .find(|(id, ..)| *id == pane)
+                    {
+                        Some((_, w, h)) => tile_axis(w, h),
+                        None => Some(SplitAxis::Horizontal),
+                    }
+                });
+                match beside.zip(axis) {
+                    Some((pane, axis)) => self.split_built_pane(pane, id, axis, false, window, cx),
+                    None => self.push_pane_tab(id, window, cx),
+                }
+            }
         }
     }
 
@@ -772,6 +855,55 @@ impl Workspace {
             }
             Err(why) => window.push_notification(Notification::info(why), cx),
         }
+    }
+
+    /// [`Self::open_terminal_there`] with the new pane `place`d beside the
+    /// pane that was split (as [`Self::open_remote_agent_beside`] does),
+    /// else in a tab of its own when that pane is gone or has no room; or a
+    /// notification of why it can't open there (`start`'s `Err`).
+    fn open_terminal_at(
+        &mut self,
+        machine: &str,
+        start: Result<String, String>,
+        place: SplitPlace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::features::remote::{self, StartTerminal};
+        let cwd = match start {
+            Ok(cwd) => cwd,
+            Err(why) => {
+                window.push_notification(Notification::info(why), cx);
+                return;
+            }
+        };
+        let unavailable = language::text(cx, "workspace.machines.terminal_unavailable");
+        let Some(target) = remote::terminal_target(machine, cx) else {
+            window.push_notification(Notification::warning(unavailable), cx);
+            return;
+        };
+        let machine = target.0.fingerprint.clone();
+        let title: SharedString = format!(
+            "{} · {}",
+            target.0.name,
+            language::text(cx, "workspace.pane_kind.terminal")
+        )
+        .into();
+        let (rows, cols) = crate::features::terminal::INITIAL_GRID;
+        let start = StartTerminal::Open { cwd, rows, cols };
+        cx.spawn_in(window, async move |this, cx| {
+            let result = remote::start_terminal(target, start, unavailable, cx).await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(connection) => {
+                    remote::refresh_terminals(&machine, cx);
+                    this.show_relay_terminal_placed(machine, title, connection, place, window, cx);
+                }
+                Err(why) => {
+                    window.push_notification(Notification::warning(format!("{why:#}")), cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// The machine (its key) the shown tab's new terminal opens on when it
@@ -1201,10 +1333,11 @@ impl Workspace {
 
     /// Split the focused pane: with `what`, that kind and target; otherwise
     /// what [`gentle_core::pane_split::plan`] says the focused pane splits
-    /// into: its own kind in its folder (or on its file) here, a new agent
-    /// session on the machine whose session it follows — never one of this
-    /// computer's — and nothing for another machine's terminal or file.
-    /// `before` places the new pane before the focused one (left or above).
+    /// into: its own kind in its folder (or on its file) here, a new terminal
+    /// on the machine whose terminal it shows, a new agent session on the
+    /// machine whose session it follows — never one of this computer's — and
+    /// nothing for another machine's file (`gentle-shell-gpui#1`). `before`
+    /// places the new pane before the focused one (left or above).
     pub(super) fn split(
         &mut self,
         axis: SplitAxis,
@@ -1232,7 +1365,38 @@ impl Workspace {
                 };
                 match gentle_core::pane_split::plan(&self.split_facts(pane, cx)) {
                     SplitPlan::Nothing => return,
-                    SplitPlan::Remote { machine, folder } => {
+                    // Another machine's terminal: another terminal of that
+                    // machine, in the folder it lists for this shell, on the
+                    // side the split asked for, through the remote-terminal
+                    // path the layout menu's "Split with terminal" takes,
+                    // never from the local factory.
+                    SplitPlan::Remote {
+                        kind: SplitKind::Terminal,
+                        machine,
+                        folder,
+                    } => {
+                        let name = pane
+                            .terminal_view()
+                            .map(|view| view.read(cx).title())
+                            .unwrap_or_default();
+                        let start = crate::features::remote::terminal_machine(&machine, &name, cx)
+                            .map(|_| folder);
+                        self.open_terminal_at(
+                            &machine,
+                            start,
+                            SplitPlace {
+                                pane: focused,
+                                axis,
+                                before,
+                            },
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
+                    SplitPlan::Remote {
+                        machine, folder, ..
+                    } => {
                         self.open_remote_agent_beside(
                             &machine,
                             &folder,
@@ -2225,6 +2389,14 @@ struct SplitPlace {
     before: bool,
 }
 
+/// Where a new relay terminal goes: `beside` a pane along the side tiling
+/// picks, or `place`d as the split that opened it asked.
+#[derive(Clone, Copy)]
+enum RelayTerminalPlace {
+    Beside(Option<PaneId>),
+    Split(SplitPlace),
+}
+
 /// `kind` as a split's rule ([`gentle_core::pane_split`]) names it.
 fn split_kind(kind: PaneKind) -> gentle_core::pane_split::SplitKind {
     use gentle_core::pane_split::SplitKind;
@@ -2555,74 +2727,215 @@ mod tests {
         assert_eq!(followed, (Some(expected.clone()), Some(expected)));
     }
 
+    /// Splitting a pane that shows another machine's terminal — from Split
+    /// Right, Split Down, Split Left, Split Up and Tile, the ways the leader,
+    /// the chords, the layout menu and the palette split — opens a second
+    /// terminal of that same machine in the folder it lists for the shell,
+    /// beside it, through the remote-terminal path: never a shell from the
+    /// local factory, never a tab of its own, and the pane split stays as it
+    /// was.
     #[gpui::test]
     fn relay_terminal_same_kind_split_never_uses_local_factory(cx: &mut TestAppContext) {
         use std::cell::Cell;
-        use std::net::{TcpListener, TcpStream};
+        use std::time::{Duration, Instant};
 
         use pi_rpc::remote::{Connection, Stream};
 
-        use crate::features::remote::RelayTerminal;
+        use crate::features::remote::{self, RelayTerminal, SavedMachine, TerminalInfo};
 
-        let space = Space::new("A".into(), std::env::temp_dir());
-        with_workspace(cx, vec![space], 0, |ws, window, cx| {
-            let calls = Rc::new(Cell::new(0));
+        cx.executor().allow_parking();
+        let calls = Rc::new(Cell::new(0));
+        let cases = [
+            ("Split Right", SplitAxis::Horizontal, false),
+            ("Split Down", SplitAxis::Vertical, false),
+            ("Split Left", SplitAxis::Horizontal, true),
+            ("Split Up", SplitAxis::Vertical, true),
+            ("Tile", SplitAxis::Horizontal, false),
+        ];
+        for (index, (label, axis, before)) in cases.into_iter().enumerate() {
+            let space = Space::new("A".into(), std::env::temp_dir());
+            let (workspace, mut cx) =
+                super::super::render::tests::drawn_workspace(cx, space, 1280., 1.);
             let counter = calls.clone();
-            let mut factories = PaneFactories::get(cx);
-            let local_terminal = factories.terminal.take().unwrap();
-            factories.terminal = Some(Rc::new(move |cwd, window, cx| {
-                counter.set(counter.get() + 1);
-                local_terminal(cwd, window, cx)
-            }));
-            cx.set_global(factories);
-
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let desktop = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-            let (_peer, _) = listener.accept().unwrap();
-            let connection = Connection::plain(Stream::Tcp(desktop), "relay".into()).unwrap();
-            let terminal = RelayTerminal::for_test(connection, "shell");
-            ws.show_relay_terminal(
-                "relay".into(),
-                "Remote shell".into(),
-                terminal,
-                None,
-                window,
-                cx,
-            );
-            let relay = ws.focused_pane().unwrap();
-            let original_tab = ws.tab().unwrap().id;
-            let original_view = ws.panes[&relay].item.view.entity_id();
-
-            let outcomes =
-                [Some(SplitAxis::Horizontal), Some(SplitAxis::Vertical), None].map(|axis| {
-                    // On the unfixed build, refocus the relay after each local pane opens.
-                    if ws.focused_pane() != Some(relay) {
-                        ws.activate(0, window, cx);
-                        ws.focus_pane(relay, window, cx);
+            cx.update(|_, cx| {
+                let mut factories = PaneFactories::get(cx);
+                let local_terminal = factories.terminal.take().unwrap();
+                factories.terminal = Some(Rc::new(move |cwd, window, cx| {
+                    counter.set(counter.get() + 1);
+                    local_terminal(cwd, window, cx)
+                }));
+                cx.set_global(factories);
+            });
+            let pair = || {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let desktop = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+                let (relay, _) = listener.accept().unwrap();
+                (
+                    Connection::plain(Stream::Tcp(desktop), "relay".into()).unwrap(),
+                    Connection::plain(Stream::Tcp(relay), "desktop".into()).unwrap(),
+                )
+            };
+            let hello = serde_json::json!({"type":"hello", "version":1, "terminalSessions":true});
+            let saved = SavedMachine {
+                name: "studio".into(),
+                host: "127.0.0.1".into(),
+                port: 1,
+                fingerprint: format!("SHA256:studio{index}"),
+            };
+            let (follower, _follower_peer) = pair();
+            cx.update(|_, cx| {
+                remote::load(None, None, false, cx);
+                remote::serve_machine(saved.clone(), follower, &hello, Vec::new(), cx);
+                remote::set_terminal_list(
+                    &saved.fingerprint,
+                    vec![TerminalInfo {
+                        terminal: "shell".into(),
+                        cwd: "/srv/app".into(),
+                    }],
+                    cx,
+                );
+                cx.set_global(remote::TestTerminalConnections::default());
+            });
+            let (shell, _shell_peer) = pair();
+            let (relay, original_view, original_tab) = cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    ws.show_relay_terminal(
+                        saved.fingerprint.clone(),
+                        "studio · Terminal".into(),
+                        RelayTerminal::for_test(shell, "shell"),
+                        None,
+                        window,
+                        cx,
+                    );
+                    let relay = ws.focused_pane().unwrap();
+                    let view = ws.panes[&relay].item.view.entity_id();
+                    (relay, view, ws.tab().unwrap().id)
+                })
+            });
+            let (desktop, machine) = pair();
+            cx.update(|_, cx| {
+                cx.global_mut::<remote::TestTerminalConnections>()
+                    .0
+                    .push_back((desktop, hello.clone()));
+            });
+            cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    if label == "Tile" {
+                        ws.tile(None, window, cx);
+                    } else {
+                        ws.split(axis, None, before, window, cx);
                     }
-                    match axis {
-                        Some(axis) => ws.split(axis, None, false, window, cx),
-                        None => ws.tile(None, window, cx),
-                    }
-                    let tab = ws.tab().unwrap();
-                    let unchanged = ws.space().unwrap().tabs.len() == 1
-                        && tab.id == original_tab
-                        && tab.built_tree() == Some(&PaneTree::Leaf(relay))
-                        && ws.focused_pane() == Some(relay)
-                        && ws.panes[&relay].item.view.entity_id() == original_view
-                        && ws.panes[&relay]
-                            .terminal_view()
-                            .unwrap()
-                            .read(cx)
-                            .follows_terminal("relay", "shell");
-                    (calls.replace(0), unchanged)
                 });
+            });
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                assert_eq!(
+                    cx.global::<remote::TestTerminalConnections>().0.len(),
+                    0,
+                    "{label}: the split did not ask the machine for a terminal"
+                );
+            });
+            let opened = {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let incoming = machine.incoming();
+                loop {
+                    cx.run_until_parked();
+                    if let Ok(record) = incoming.try_recv() {
+                        break record;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "{label}: the machine received no terminal_open"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
             assert_eq!(
-                outcomes,
-                [(0, true); 3],
-                "local factory calls and unchanged relay pane after Split Right, Split Down, Tile"
+                opened,
+                serde_json::json!({"type":"terminal_open", "id":"open", "cwd":"/srv/app",
+                    "rows":24, "cols":80}),
+                "{label}"
             );
-        });
+            machine
+                .send(
+                    &serde_json::json!({"type":"terminal_opened", "id":"open", "terminal":"split"}),
+                )
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    let _ = window.draw(cx);
+                });
+                if workspace.read_with(&cx, |ws, cx| {
+                    ws.relay_terminal_pane(&saved.fingerprint, "split", cx)
+                        .is_some()
+                }) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{label}: the second terminal never opened beside the pane"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            cx.update(|window, cx| {
+                assert_eq!(
+                    window.notifications(cx).len(),
+                    0,
+                    "{label}: a notification showed"
+                );
+                workspace.update(cx, |ws, cx| {
+                    let pane = ws
+                        .relay_terminal_pane(&saved.fingerprint, "split", cx)
+                        .unwrap()
+                        .0;
+                    assert_eq!(
+                        calls.get(),
+                        0,
+                        "{label}: the local terminal factory opened it"
+                    );
+                    assert_eq!(
+                        ws.focused_pane(),
+                        Some(pane),
+                        "{label}: the new terminal has no focus"
+                    );
+                    assert_eq!(
+                        ws.space().unwrap().tabs.len(),
+                        1,
+                        "{label}: it opened a tab of its own"
+                    );
+                    let tab = ws.tab().unwrap();
+                    assert_eq!(tab.id, original_tab, "{label}: another tab");
+                    // On the side asked for: before the pane when Split Left
+                    // or Split Up, after it when Split Right or Split Down,
+                    // and along the longer side when tiled.
+                    let tree = if before {
+                        leaf_split(axis, pane, relay)
+                    } else {
+                        leaf_split(axis, relay, pane)
+                    };
+                    assert_eq!(
+                        tab.built_tree(),
+                        Some(&tree),
+                        "{label}: not beside the pane on the side asked for"
+                    );
+                    assert_eq!(
+                        ws.panes[&relay].item.view.entity_id(),
+                        original_view,
+                        "{label}: the pane that was split changed"
+                    );
+                    let view = ws.panes[&pane].terminal_view().unwrap();
+                    let view = view.read(cx);
+                    assert!(view.is_remote(), "{label}: not a remote terminal");
+                    assert_eq!(
+                        view.relay_machine(),
+                        Some(saved.fingerprint.as_str()),
+                        "{label}: another machine's terminal"
+                    );
+                });
+            });
+        }
     }
 
     fn views(ws: &Workspace, panes: &[PaneId]) -> Vec<EntityId> {
