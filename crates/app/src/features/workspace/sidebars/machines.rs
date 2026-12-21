@@ -53,13 +53,14 @@ impl Workspace {
         Some((terminal.relay_machine()?, terminal))
     }
 
-    /// Move only a standalone relay terminal's row, and only while its
-    /// owner actually has a Machines group. Mixed tabs remain navigable.
+    /// Move a relay terminal tab's row under its machine while its owner
+    /// actually has a Machines group, whether it stands alone or splits
+    /// beside other panes. Mixed tabs remain navigable.
     pub(super) fn tab_lists_under_machine(&self, tab: &TabState, cx: &App) -> bool {
-        let Some(PaneTree::Leaf(pane)) = tab.built_tree() else {
+        let TabState::Built { focused, .. } = tab else {
             return false;
         };
-        let Some((owner, _)) = self.relay_terminal(*pane, cx) else {
+        let Some((owner, _)) = self.relay_terminal(*focused, cx) else {
             return false;
         };
         remote::get(cx).is_some_and(|state| {
@@ -234,13 +235,16 @@ impl Workspace {
                 );
             }
             let prefix = format!("{ix}-");
-            guide = guide.children(self.session_rows(&saved, sessions, &prefix, cx));
-            for (pane, title) in open {
-                guide = guide.child(self.open_terminal_row(pane, title, cx));
-            }
-            for info in detached {
-                guide = guide.child(self.detached_terminal_row(&saved.fingerprint, info, cx));
-            }
+            let mut rendered_tabs = std::collections::HashSet::new();
+            guide = guide.children(self.session_rows(
+                &saved,
+                sessions,
+                &prefix,
+                &mut rendered_tabs,
+                cx,
+            ));
+            guide =
+                guide.children(self.terminal_rows(&saved, open, detached, &mut rendered_tabs, cx));
             if let Some(why) = terminals_error {
                 // One line; the whole reason in its tooltip.
                 let text: SharedString =
@@ -550,6 +554,177 @@ impl Workspace {
             .count()
     }
 
+    /// The split tab holding open pane `pane`: its workspace, tab index
+    /// and tab id.
+    pub(super) fn split_tab_of_pane(&self, pane: PaneId) -> Option<(usize, usize, usize)> {
+        let (space, index) = self.pane_location(pane)?;
+        let tab = self.spaces.get(space)?.tabs.get(index)?;
+        let TabState::Built { tree, .. } = &tab.state else {
+            return None;
+        };
+        (tree.leaves().len() > 1).then_some((space, index, tab.id))
+    }
+
+    /// The saved split tab not built yet holding `machine`'s relay terminal
+    /// `id`: its workspace, tab index and tab id.
+    pub(super) fn split_saved_terminal_tab_holding(
+        &self,
+        machine: &str,
+        id: &str,
+        cx: &App,
+    ) -> Option<(usize, usize, usize)> {
+        self.spaces.iter().enumerate().find_map(|(space, entry)| {
+            entry.tabs.iter().enumerate().find_map(|(index, tab)| {
+                let TabState::Unbuilt(saved) = &tab.state else {
+                    return None;
+                };
+                if self.tab_machine(&tab.state, cx).as_deref() != Some(machine) {
+                    return None;
+                }
+                let leaves = saved.layout.leaves();
+                (leaves.len() > 1
+                    && leaves.iter().any(|pane| {
+                        pane.remote.as_ref().is_some_and(|remote| {
+                            remote.machine == machine
+                                && matches!(&remote.target, MachineItem::Terminal(terminal) if terminal == id)
+                        })
+                    }))
+                .then_some((space, index, tab.id))
+            })
+        })
+    }
+
+    /// The tabs `session_rows` groups from `sessions`, by id.
+    fn session_grouped_tabs(
+        &self,
+        saved: &SavedMachine,
+        sessions: &[(String, String, Option<SessionStatus>)],
+        cx: &App,
+    ) -> std::collections::HashSet<usize> {
+        let machine = saved.fingerprint.as_str();
+        sessions
+            .iter()
+            .filter_map(|(id, _, _)| {
+                self.split_tab_holding(machine, id, cx)
+                    .map(|(_, _, tab_id)| tab_id)
+            })
+            .collect()
+    }
+
+    /// A split tab of `machine` as its sidebar rows: its tab row with its
+    /// panes nested under it, like the Workspaces accordion.
+    fn grouped_tab_rows(
+        &self,
+        machine: &str,
+        space: usize,
+        index: usize,
+        failed: &[String],
+        cx: &mut Context<Self>,
+    ) -> Option<Vec<AnyElement>> {
+        let shown = space == self.current
+            && self.spaces.get(space).is_some_and(|s| s.active == index)
+            && self.selected_machine.as_deref() == Some(machine);
+        let entry = self.sidebar_tab_entry(space, index, shown, failed, cx)?;
+        let mut rows = vec![self.tab_row(&entry, INDENT - 14., cx)];
+        if entry.panes > 1 {
+            rows.extend(self.split_sidebar_rows(&entry, cx));
+        }
+        Some(rows)
+    }
+
+    /// How many terminal rows `terminal_rows` draws for `saved`: a split
+    /// tab holding relay terminals counts once, and a tab `sessions`
+    /// already grouped counts none.
+    pub(super) fn terminal_row_count(
+        &self,
+        saved: &SavedMachine,
+        sessions: &[(String, String, Option<SessionStatus>)],
+        open: &[(PaneId, SharedString)],
+        detached: &[TerminalInfo],
+        cx: &App,
+    ) -> usize {
+        let machine = saved.fingerprint.as_str();
+        let session_tabs = self.session_grouped_tabs(saved, sessions, cx);
+        let mut counted_tabs = std::collections::HashSet::new();
+        let mut count = 0;
+        for (pane, _) in open {
+            match self.split_tab_of_pane(*pane) {
+                Some((_, _, tab_id)) => {
+                    if session_tabs.contains(&tab_id) {
+                        continue;
+                    }
+                    if counted_tabs.insert(tab_id) {
+                        count += 1;
+                    }
+                }
+                None => count += 1,
+            }
+        }
+        for info in detached {
+            match self.split_saved_terminal_tab_holding(machine, &info.terminal, cx) {
+                Some((_, _, tab_id)) => {
+                    if session_tabs.contains(&tab_id) {
+                        continue;
+                    }
+                    if counted_tabs.insert(tab_id) {
+                        count += 1;
+                    }
+                }
+                None => count += 1,
+            }
+        }
+        count
+    }
+
+    /// `machine`'s open and detached shells as sidebar rows: a split tab
+    /// holding relay terminals draws once as its tab row with its panes
+    /// nested under it (unless `rendered_tabs` already gives that tab, from
+    /// its sessions); every other shell keeps its own row.
+    pub(super) fn terminal_rows(
+        &self,
+        saved: &SavedMachine,
+        open: Vec<(PaneId, SharedString)>,
+        detached: Vec<TerminalInfo>,
+        rendered_tabs: &mut std::collections::HashSet<usize>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let machine = saved.fingerprint.as_str();
+        let failed = self.failed_here(cx);
+        let mut rows = Vec::new();
+        for (pane, title) in open {
+            if let Some((space, index, tab_id)) = self.split_tab_of_pane(pane) {
+                if rendered_tabs.contains(&tab_id) {
+                    continue;
+                }
+                if let Some(grouped) = self.grouped_tab_rows(machine, space, index, &failed, cx) {
+                    rendered_tabs.insert(tab_id);
+                    rows.push(v_flex().gap_px().children(grouped).into_any_element());
+                    continue;
+                }
+            }
+            rows.push(self.open_terminal_row(pane, title, cx).into_any_element());
+        }
+        for info in detached {
+            if let Some((space, index, tab_id)) =
+                self.split_saved_terminal_tab_holding(machine, &info.terminal, cx)
+            {
+                if rendered_tabs.contains(&tab_id) {
+                    continue;
+                }
+                if let Some(grouped) = self.grouped_tab_rows(machine, space, index, &failed, cx) {
+                    rendered_tabs.insert(tab_id);
+                    rows.push(v_flex().gap_px().children(grouped).into_any_element());
+                    continue;
+                }
+            }
+            rows.push(
+                self.detached_terminal_row(&saved.fingerprint, info, cx)
+                    .into_any_element(),
+            );
+        }
+        rows
+    }
+
     /// `machine`'s listed sessions as sidebar rows: a split local tab
     /// holding one or more of them draws once as that tab's row with its
     /// panes nested under it, like the Workspaces accordion; every other
@@ -559,25 +734,19 @@ impl Workspace {
         saved: &SavedMachine,
         sessions: Vec<(String, String, Option<SessionStatus>)>,
         prefix: &str,
+        rendered_tabs: &mut std::collections::HashSet<usize>,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let machine = saved.fingerprint.as_str();
         let failed = self.failed_here(cx);
-        let mut rendered_tabs = std::collections::HashSet::new();
         let mut rows = Vec::with_capacity(sessions.len());
         for (n, (id, title, status)) in sessions.into_iter().enumerate() {
             if let Some((space, index, tab_id)) = self.split_tab_holding(machine, &id, cx) {
                 if !rendered_tabs.insert(tab_id) {
                     continue;
                 }
-                let shown = space == self.current
-                    && self.spaces.get(space).is_some_and(|s| s.active == index)
-                    && self.selected_machine.as_deref() == Some(machine);
-                if let Some(entry) = self.sidebar_tab_entry(space, index, shown, &failed, cx) {
-                    rows.push(self.tab_row(&entry, INDENT - 14., cx));
-                    if entry.panes > 1 {
-                        rows.extend(self.split_sidebar_rows(&entry, cx));
-                    }
+                if let Some(grouped) = self.grouped_tab_rows(machine, space, index, &failed, cx) {
+                    rows.extend(grouped);
                     continue;
                 }
             }
@@ -6345,6 +6514,7 @@ mod tests {
         let (studio, hello, follower_peer) =
             studio_with_terminals(&mut cx, &dir, vec![listed("s1", &dir.0)]);
         cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx));
             remote::set_terminal_list(
                 &studio.fingerprint,
                 vec![TerminalInfo {
@@ -6425,6 +6595,22 @@ mod tests {
         assert!(
             cx.update(|_, cx| cx.global::<remote::TestTerminalConnections>().0.is_empty()),
             "the saved terminal attach used its one queued connection"
+        );
+        let tab_id = workspace.read_with(&cx, |ws, _| ws.spaces[0].tabs[0].id);
+        let split0: &'static str = Box::leak(format!("sidebar-split-{tab_id}-0").into_boxed_str());
+        let split1: &'static str = Box::leak(format!("sidebar-split-{tab_id}-1").into_boxed_str());
+        redraw_until(&mut cx, |cx| cx.debug_bounds(split0).is_some());
+        assert!(
+            cx.debug_bounds("sidebar-tab-0-0").is_some(),
+            "the mixed split lists as one tab row"
+        );
+        assert!(
+            cx.debug_bounds(split1).is_some(),
+            "both panes of the mixed split nest under its tab row"
+        );
+        assert!(
+            cx.debug_bounds("open-relay-terminal").is_none(),
+            "the mixed split's remote terminal is not a sibling terminal row"
         );
     }
 

@@ -669,8 +669,10 @@ impl Workspace {
         }
         let machine = saved.fingerprint.as_str();
         let mut placed = self.place_in_machine_spaces(machine, &spaces, &listing.sessions, cx);
-        // A split local tab holding more than one listed session lists once,
-        // where its first listed session lists.
+        let (mut open_placed, mut detached_placed) =
+            self.place_shells_in_machine_spaces(machine, &spaces, &listing, cx);
+        // A split local tab holding more than one of the machine's panes
+        // lists once, where its first pane lists.
         let mut tab_placement: HashMap<usize, Placement> = HashMap::new();
         for ((id, _, _), placement) in listing.sessions.iter().zip(placed.iter_mut()) {
             let Some((_, _, tab_id)) = self.split_tab_holding(machine, id, cx) else {
@@ -683,8 +685,30 @@ impl Workspace {
                 }
             }
         }
-        let (open_placed, detached_placed) =
-            self.place_shells_in_machine_spaces(machine, &spaces, &listing, cx);
+        for ((pane, _), placement) in listing.open.iter().zip(open_placed.iter_mut()) {
+            let Some((_, _, tab_id)) = self.split_tab_of_pane(*pane) else {
+                continue;
+            };
+            match tab_placement.get(&tab_id) {
+                Some(first) => *placement = *first,
+                None => {
+                    tab_placement.insert(tab_id, *placement);
+                }
+            }
+        }
+        for (info, placement) in listing.detached.iter().zip(detached_placed.iter_mut()) {
+            let Some((_, _, tab_id)) =
+                self.split_saved_terminal_tab_holding(machine, &info.terminal, cx)
+            else {
+                continue;
+            };
+            match tab_placement.get(&tab_id) {
+                Some(first) => *placement = *first,
+                None => {
+                    tab_placement.insert(tab_id, *placement);
+                }
+            }
+        }
         let mut nested: Vec<MachineList> = std::iter::repeat_with(MachineList::default)
             .take(spaces.len())
             .collect();
@@ -872,8 +896,7 @@ impl Workspace {
             language::text(cx, "workspace.machines.toggle_sessions").replace("{}", &space.name);
         let (machine, root) = (space.machine.clone(), space.root.clone());
         let count = self.session_row_count(saved, &inside.sessions, cx)
-            + inside.open.len()
-            + inside.detached.len();
+            + self.terminal_row_count(saved, &inside.sessions, &inside.open, &inside.detached, cx);
         let row = h_flex()
             .id(SharedString::from(format!("machine-workspace-{ix}-{w}")))
             .role(Role::Button)
@@ -1030,15 +1053,10 @@ impl Workspace {
                 detached,
             } = inside;
             let prefix = format!("{ix}-w{w}-");
-            guide = guide.children(self.session_rows(saved, sessions, &prefix, cx));
-            let mut shells: Vec<AnyElement> = Vec::new();
-            for (pane, title) in open_shells {
-                shells.push(self.open_terminal_row(pane, title, cx).into_any_element());
-            }
-            for info in detached {
-                let row = self.detached_terminal_row(&saved.fingerprint, info, cx);
-                shells.push(row.into_any_element());
-            }
+            let mut rendered_tabs = std::collections::HashSet::new();
+            guide =
+                guide.children(self.session_rows(saved, sessions, &prefix, &mut rendered_tabs, cx));
+            let shells = self.terminal_rows(saved, open_shells, detached, &mut rendered_tabs, cx);
             for (n, shell) in shells.into_iter().enumerate() {
                 guide = guide.child(
                     div()
@@ -2594,6 +2612,109 @@ mod tests {
             "open-relay-terminal",
             "machine-workspace-terminal-0-0-0"
         ));
+    }
+
+    /// A split tab holding two remote terminals of one machine lists in
+    /// that machine's sidebar as one tab row with its two panes nested in
+    /// tree order, counts once in its machine workspace, and a pane row
+    /// reveals its pane.
+    #[gpui_kit::test]
+    fn a_split_remote_terminal_tab_lists_as_one_tab_with_its_panes_nested(cx: &mut TestAppContext) {
+        use crate::shared::pane::SplitAxis;
+        use remote::TestTerminalConnections;
+
+        fn leaked(text: String) -> &'static str {
+            Box::leak(text.into_boxed_str())
+        }
+
+        cx.executor().allow_parking();
+        let (workspace, mut cx, saved, _scratch, _received) =
+            served_with(cx, "split-terminals", Vec::new(), true);
+        let mut hello = pi_rpc::remote::plain::hello();
+        hello["terminalSessions"] = true.into();
+        cx.update(|_, cx| {
+            remote::set_terminal_list(&saved.fingerprint, shells(&[("shell", "/srv/app")]), cx);
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/srv/app", cx)
+            });
+        });
+        let _shell = show_shell(&workspace, &saved, "shell", &mut cx);
+        let (desktop, relay) = relay_pair();
+        let (lister, _unanswered) = relay_pair();
+        cx.update(|_, cx| {
+            let mut queue = TestTerminalConnections::default();
+            queue.0.push_back((desktop, hello.clone()));
+            queue.0.push_back((lister, hello));
+            cx.set_global(queue);
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.split(SplitAxis::Horizontal, None, false, window, cx)
+            })
+        });
+        let open = next_record(&mut cx, &relay);
+        assert_eq!(open["type"], "terminal_open");
+        assert_eq!(open["cwd"], "/srv/app");
+        relay
+            .send(&serde_json::json!({
+                "type": "terminal_opened",
+                "id": open["id"],
+                "terminal": "split"
+            }))
+            .unwrap();
+        redraw_until(&mut cx, |cx| {
+            workspace.read_with(cx, |ws, cx| {
+                ws.relay_terminal_pane(&saved.fingerprint, "split", cx)
+                    .is_some()
+            })
+        });
+        draw(&mut cx);
+        let (tab_id, first, second) = workspace.read_with(&cx, |ws, _| {
+            let tab = ws.tab().unwrap();
+            let leaves = tab.leaves();
+            assert_eq!(leaves.len(), 2, "the split holds both terminals in one tab");
+            (tab.id, leaves[0], leaves[1])
+        });
+        let machine_y = cx.debug_bounds("sidebar-machine-0").unwrap().origin.y;
+        assert!(
+            cx.debug_bounds("machine-workspace-count-0-0-1").is_some(),
+            "the split counts once in its machine workspace"
+        );
+        assert!(
+            cx.debug_bounds("machine-workspace-count-0-0-2").is_none(),
+            "the split's two terminals do not count as two"
+        );
+        let tab_row = cx
+            .debug_bounds("sidebar-tab-0-0")
+            .expect("the split lists as one tab row");
+        assert!(
+            tab_row.origin.y > machine_y,
+            "the tab row lists under its machine, not in the Workspaces rows"
+        );
+        assert!(
+            cx.debug_bounds(leaked(format!("sidebar-tab-panes-{tab_id}-2")))
+                .is_some(),
+            "the tab row carries its pane count badge"
+        );
+        let split0 = cx
+            .debug_bounds(leaked(format!("sidebar-split-{tab_id}-0")))
+            .expect("the first pane has its nested row");
+        let split1 = cx
+            .debug_bounds(leaked(format!("sidebar-split-{tab_id}-1")))
+            .expect("the second pane has its nested row");
+        assert!(
+            tab_row.origin.y < split0.origin.y && split0.origin.y < split1.origin.y,
+            "the panes nest under the tab row in tree order"
+        );
+        assert!(
+            cx.debug_bounds("open-relay-terminal").is_none(),
+            "the split's terminals are not two sibling terminal rows"
+        );
+        cx.simulate_click(split0.center(), gpui_kit::Modifiers::none());
+        redraw_until(&mut cx, |cx| {
+            workspace.read_with(cx, |ws, _| ws.focused_pane() == Some(first))
+        });
+        assert_ne!(first, second);
     }
 
     /// Drag the row `from` and drop it on the row `onto`, as a person does.
