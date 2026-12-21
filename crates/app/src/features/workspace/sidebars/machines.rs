@@ -233,16 +233,8 @@ impl Workspace {
                     .debug_selector(|| "machine-no-sessions".into()),
                 );
             }
-            for (n, (id, title, status)) in sessions.into_iter().enumerate() {
-                let at = SessionRef {
-                    machine: saved.fingerprint.clone(),
-                    machine_name: saved.name.clone(),
-                    session: id,
-                    title,
-                };
-                guide =
-                    guide.child(self.remote_session_row(format!("{ix}-{n}"), at, status, None, cx));
-            }
+            let prefix = format!("{ix}-");
+            guide = guide.children(self.session_rows(&saved, sessions, &prefix, cx));
             for (pane, title) in open {
                 guide = guide.child(self.open_terminal_row(pane, title, cx));
             }
@@ -497,6 +489,110 @@ impl Workspace {
                     .is_some_and(|at| at.machine == machine && at.session == session);
             found.then_some(*id)
         })
+    }
+
+    /// The split local tab holding `machine`'s listed session `id`,
+    /// built or a saved tab not built yet: its workspace, tab index, and
+    /// tab id.
+    pub(super) fn split_tab_holding(
+        &self,
+        machine: &str,
+        id: &str,
+        cx: &App,
+    ) -> Option<(usize, usize, usize)> {
+        if let Some(pane) = self.remote_session_pane(machine, id, cx)
+            && let Some((space, index)) = self.pane_location(pane)
+            && let Some(tab) = self.spaces.get(space).and_then(|s| s.tabs.get(index))
+            && let TabState::Built { tree, .. } = &tab.state
+            && tree.leaves().len() > 1
+        {
+            return Some((space, index, tab.id));
+        }
+        self.spaces.iter().enumerate().find_map(|(space, entry)| {
+            entry.tabs.iter().enumerate().find_map(|(index, tab)| {
+                let TabState::Unbuilt(saved) = &tab.state else {
+                    return None;
+                };
+                if self.tab_machine(&tab.state, cx).as_deref() != Some(machine) {
+                    return None;
+                }
+                let leaves = saved.layout.leaves();
+                (leaves.len() > 1
+                    && leaves.iter().any(|pane| {
+                        pane.remote.as_ref().is_some_and(|remote| {
+                            remote.machine == machine
+                                && remote.target == MachineItem::Session(id.to_owned())
+                        })
+                    }))
+                .then_some((space, index, tab.id))
+            })
+        })
+    }
+
+    /// How many session rows `session_rows` draws for `saved`'s listed
+    /// `sessions`: the sessions of one grouped split tab count once.
+    pub(super) fn session_row_count(
+        &self,
+        saved: &SavedMachine,
+        sessions: &[(String, String, Option<SessionStatus>)],
+        cx: &App,
+    ) -> usize {
+        let machine = saved.fingerprint.as_str();
+        let mut grouped = std::collections::HashSet::new();
+        sessions
+            .iter()
+            .filter(|(id, _, _)| {
+                let Some((_, _, tab_id)) = self.split_tab_holding(machine, id, cx) else {
+                    return true;
+                };
+                grouped.insert(tab_id)
+            })
+            .count()
+    }
+
+    /// `machine`'s listed sessions as sidebar rows: a split local tab
+    /// holding one or more of them draws once as that tab's row with its
+    /// panes nested under it, like the Workspaces accordion; every other
+    /// session keeps its own row. `prefix` starts each session row's key.
+    pub(super) fn session_rows(
+        &self,
+        saved: &SavedMachine,
+        sessions: Vec<(String, String, Option<SessionStatus>)>,
+        prefix: &str,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let machine = saved.fingerprint.as_str();
+        let failed = self.failed_here(cx);
+        let mut rendered_tabs = std::collections::HashSet::new();
+        let mut rows = Vec::with_capacity(sessions.len());
+        for (n, (id, title, status)) in sessions.into_iter().enumerate() {
+            if let Some((space, index, tab_id)) = self.split_tab_holding(machine, &id, cx) {
+                if !rendered_tabs.insert(tab_id) {
+                    continue;
+                }
+                let shown = space == self.current
+                    && self.spaces.get(space).is_some_and(|s| s.active == index)
+                    && self.selected_machine.as_deref() == Some(machine);
+                if let Some(entry) = self.sidebar_tab_entry(space, index, shown, &failed, cx) {
+                    rows.push(self.tab_row(&entry, INDENT - 14., cx));
+                    if entry.panes > 1 {
+                        rows.extend(self.split_sidebar_rows(&entry, cx));
+                    }
+                    continue;
+                }
+            }
+            let at = SessionRef {
+                machine: saved.fingerprint.clone(),
+                machine_name: saved.name.clone(),
+                session: id,
+                title,
+            };
+            rows.push(
+                self.remote_session_row(format!("{prefix}{n}"), at, status, None, cx)
+                    .into_any_element(),
+            );
+        }
+        rows
     }
 
     /// A machine as a 26 px row: its icon, name, connection dot and session
@@ -1593,6 +1689,144 @@ pub(super) mod launcher_tests {
             assert_eq!(workspace.read(cx).panes.len(), panes);
             assert_eq!(window.notifications(cx).len(), notices + 1);
         });
+    }
+
+    /// Splitting a remote agent pane opens the new session beside it in the
+    /// same local tab; the Machines sidebar draws that split as one tab row
+    /// with the pane count badge and its panes nested under it, like the
+    /// Workspaces accordion, and a pane row still reveals its pane.
+    #[gpui_kit::test]
+    fn a_live_remote_split_lists_as_one_tab_with_its_panes_nested(cx: &mut TestAppContext) {
+        use super::super::super::SplitAxis;
+        use pi_rpc::remote::relay::SessionInfo;
+        use remote::{OpenSession, SessionRef};
+        use serde_json::json;
+
+        fn leaked(text: String) -> &'static str {
+            Box::leak(text.into_boxed_str())
+        }
+
+        cx.executor().allow_parking();
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-remote-split-sidebar-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let mut space = Space::new("app".into(), scratch.0.clone());
+        space.sidebar_expanded = true;
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        let mut app = SessionInfo::named("s1", "app");
+        app.cwd = Some("/home/me/app".into());
+        let listed_s1 = app.clone();
+        let studio = SavedMachine {
+            name: "studio".into(),
+            host: "127.0.0.1".into(),
+            port: 1,
+            fingerprint: "SHA256:studio".into(),
+        };
+        let hello = json!({"type":"hello", "version":1, "exec":true});
+        let (follower, _unrouted) = relay_pair();
+        cx.update(|window, cx| {
+            remote::load(
+                Some(scratch.0.join("settings.json")),
+                Some(scratch.0.join("remote")),
+                false,
+                cx,
+            );
+            remote::serve_machine(studio.clone(), follower, &hello, vec![app], cx);
+            workspace.update(cx, |ws, cx| {
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+                ws.add_machine_space(&studio.fingerprint, "/home/me/app", cx);
+            });
+            let _ = window.draw(cx);
+        });
+        let (routed, peer) = relay_pair();
+        cx.update(|_, cx| remote::reconnect(&studio.fingerprint, Some(routed), &hello, cx));
+        assert_eq!(next_record(&mut cx, &peer), json!({"type":"list"}));
+        let at = SessionRef {
+            machine: studio.fingerprint.clone(),
+            machine_name: studio.name.clone(),
+            session: "s1".into(),
+            title: "app".into(),
+        };
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.on_open_remote_session(&OpenSession(at), window, cx)
+            })
+        });
+        let attach = next_record(&mut cx, &peer);
+        assert_eq!(
+            (attach["type"].as_str(), attach["session"].as_str()),
+            (Some("attach"), Some("s1"))
+        );
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.split(SplitAxis::Horizontal, None, false, window, cx)
+            })
+        });
+        let ask = next_record(&mut cx, &peer);
+        assert_eq!(ask["type"], "open");
+        peer.send(&json!({"type":"opened", "id": ask["id"], "session":"s2"}))
+            .unwrap();
+        redraw_until(&mut cx, |cx| {
+            workspace.read_with(cx, |ws, _| ws.panes.len() == 2)
+        });
+        let attach = next_record(&mut cx, &peer);
+        assert_eq!(
+            (attach["type"].as_str(), attach["session"].as_str()),
+            (Some("attach"), Some("s2"))
+        );
+        let (tab_id, first, second) = cx.update(|_, cx| {
+            let ws = workspace.read(cx);
+            let tab = ws.tab().unwrap();
+            let leaves = tab.leaves();
+            (tab.id, leaves[0], leaves[1])
+        });
+        let mut listed_s2 = SessionInfo::named("s2", "s2");
+        listed_s2.cwd = Some("/home/me/app".into());
+        cx.update(|_, cx| {
+            remote::set_session_list(&studio.fingerprint, vec![listed_s1, listed_s2], cx)
+        });
+        redraw_until(&mut cx, |cx| {
+            cx.debug_bounds("sidebar-machine-0").is_some()
+                && cx.debug_bounds("machine-workspace-0-0").is_some()
+        });
+        assert!(
+            cx.debug_bounds("machine-workspace-count-0-0-1").is_some(),
+            "the split counts as one tab in its machine workspace"
+        );
+        let tab_row = cx.debug_bounds("sidebar-tab-0-0");
+        assert!(tab_row.is_some(), "the live split lists as one tab row");
+        let tab_row = tab_row.unwrap();
+        assert!(
+            cx.debug_bounds(leaked(format!("sidebar-tab-panes-{tab_id}-2")))
+                .is_some(),
+            "the tab row carries its pane count badge"
+        );
+        let split0 = leaked(format!("sidebar-split-{tab_id}-0"));
+        let split1 = leaked(format!("sidebar-split-{tab_id}-1"));
+        let first_row = cx.debug_bounds(split0);
+        let second_row = cx.debug_bounds(split1);
+        assert!(first_row.is_some(), "the first pane has its nested row");
+        assert!(second_row.is_some(), "the second pane has its nested row");
+        let first_row = first_row.unwrap();
+        let second_row = second_row.unwrap();
+        assert!(
+            tab_row.origin.y < first_row.origin.y && first_row.origin.y < second_row.origin.y,
+            "the panes nest under the tab row"
+        );
+        assert!(
+            cx.debug_bounds("sidebar-remote-session-0-w0-0").is_none()
+                && cx.debug_bounds("sidebar-remote-session-0-w0-1").is_none(),
+            "the split's sessions are not two sibling remote session rows"
+        );
+        while peer.incoming().try_recv().is_ok() {}
+        cx.simulate_click(first_row.center(), gpui_kit::Modifiers::none());
+        redraw_until(&mut cx, |cx| {
+            workspace.read_with(cx, |ws, _| ws.focused_pane() == Some(first))
+        });
+        assert_ne!(first, second);
     }
 
     #[gpui_kit::test]
@@ -2971,6 +3205,11 @@ mod tests {
     use gentle_core::remote_machines::SshAddress;
 
     use super::Scratch;
+
+    /// A selector built at test time, usable with `debug_bounds`.
+    fn leaked(text: String) -> &'static str {
+        Box::leak(text.into_boxed_str())
+    }
 
     fn listed(id: &str, cwd: &std::path::Path) -> SessionInfo {
         SessionInfo {
@@ -6689,9 +6928,10 @@ mod tests {
         });
     }
 
-    /// S4: a restored split leaves the machine's tree rows listing its
-    /// sessions and shells as before, and clicking a session row reveals the
-    /// pane it already restored instead of opening a new tab.
+    /// S4: a restored remote split lists as its tab with its panes nested
+    /// under it, its machine workspace still lists the shells, and clicking a
+    /// pane row reveals the pane it already restored instead of opening a new
+    /// tab.
     #[gpui_kit::test]
     fn a_restored_remote_split_keeps_the_tree_rows_and_a_row_click_reveals_its_pane(
         cx: &mut TestAppContext,
@@ -6777,23 +7017,29 @@ mod tests {
             workspace.update(cx, |ws, cx| ws.ensure_tab_built(0, 0, window, cx))
         });
         assert!(built, "the listed split restores");
-        redraw_until(&mut cx, |cx| {
-            cx.debug_bounds("sidebar-remote-session-0-w0-0").is_some()
-        });
+        let tab_id = workspace.read_with(&cx, |ws, _| ws.spaces[0].tabs[0].id);
+        let panes_badge = leaked(format!("sidebar-tab-panes-{tab_id}-2"));
+        let split0 = leaked(format!("sidebar-split-{tab_id}-0"));
+        let split1 = leaked(format!("sidebar-split-{tab_id}-1"));
+        redraw_until(&mut cx, |cx| cx.debug_bounds(split0).is_some());
         for row in [
             "machine-workspace-0-0",
-            "sidebar-remote-session-0-w0-0",
-            "sidebar-remote-session-0-w0-1",
+            "sidebar-tab-0-0",
+            panes_badge,
+            split0,
+            split1,
             "machine-workspace-terminal-0-0-0",
             "detached-relay-terminal",
         ] {
             assert!(cx.debug_bounds(row).is_some(), "{row} isn't drawn");
         }
-        assert!(
-            cx.debug_bounds("sidebar-remote-session-0-0").is_none(),
-            "the restored sessions stayed under the machine's workspace"
-        );
-        let tab_id = workspace.read_with(&cx, |ws, _| ws.spaces[0].tabs[0].id);
+        for row in [
+            "sidebar-remote-session-0-w0-0",
+            "sidebar-remote-session-0-w0-1",
+            "sidebar-remote-session-0-0",
+        ] {
+            assert!(cx.debug_bounds(row).is_none(), "{row} is drawn");
+        }
         cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.activate(0, window, cx)));
         records_until(&mut cx, &received, "both restored panes attach", |seen| {
             seen.iter().filter(|m| m["type"] == "attach").count() == 2
@@ -6810,10 +7056,7 @@ mod tests {
             "the saved focused pane is shown"
         );
         while received.try_recv().is_ok() {}
-        let at = cx
-            .debug_bounds("sidebar-remote-session-0-w0-0")
-            .unwrap()
-            .center();
+        let at = cx.debug_bounds(split0).unwrap().center();
         cx.simulate_click(at, gpui_kit::Modifiers::none());
         redraw_until(&mut cx, |cx| {
             workspace.read_with(cx, |ws, _| ws.focused_pane() == Some(pane_s1))
@@ -6833,5 +7076,610 @@ mod tests {
                 .all(|m| !matches!(m["type"].as_str(), Some("open" | "attach"))),
             "revealing the restored pane opened or attached nothing: {sent:?}"
         );
+    }
+
+    /// A workspace saved with another machine's tabs (one agent, one split)
+    /// lists them under that machine from the start, before they are built:
+    /// none shows in the local Workspaces rows, and building them keeps them
+    /// under the machine.
+    #[gpui_kit::test]
+    fn saved_unbuilt_remote_tabs_list_under_their_machine_from_the_start(cx: &mut TestAppContext) {
+        use crate::shared::pane::SplitAxis;
+
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-saved-remote-listing-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let root = scratch.0.join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        let saved = SavedMachine::over_ssh(&SshAddress::parse("me@box").unwrap());
+        let machine = saved.fingerprint.clone();
+        let local = SavedPane {
+            kind: PaneKind::Terminal,
+            cwd: root.clone(),
+            path: None,
+            session: None,
+            title: Some("local".into()),
+            served: None,
+            remote: None,
+        };
+        let remote = |id: &str| SavedPane {
+            kind: PaneKind::Agent,
+            cwd: root.clone(),
+            path: None,
+            session: None,
+            title: Some(id.into()),
+            served: None,
+            remote: Some(Box::new(SavedRemotePane {
+                machine: machine.clone(),
+                target: MachineItem::Session(id.into()),
+                machine_name: Some(saved.name.clone()),
+            })),
+        };
+        let saved_tab = |id: usize, layout: PaneTree<SavedPane>, focused: usize| Tab {
+            id,
+            pinned: false,
+            state: TabState::Unbuilt(SavedTab {
+                layout,
+                pinned: false,
+                focused,
+                stamps: Default::default(),
+            }),
+        };
+        // A local terminal, another machine's single agent, and its split.
+        let mut space = Space::new("app".into(), root.clone());
+        space.tabs = vec![
+            saved_tab(1, PaneTree::Leaf(local), 0),
+            saved_tab(2, PaneTree::Leaf(remote("s1")), 0),
+            saved_tab(
+                3,
+                PaneTree::Split {
+                    axis: SplitAxis::Horizontal,
+                    ratio: 0.4,
+                    first: Box::new(PaneTree::Leaf(remote("s2"))),
+                    second: Box::new(PaneTree::Leaf(remote("s3"))),
+                },
+                1,
+            ),
+        ];
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        let (connection, _received) = recorded();
+        let hello = serde_json::json!({"type": "hello", "version": 1});
+        let sessions = vec![
+            listed("s1", &root),
+            listed("s2", &root),
+            listed("s3", &root),
+        ];
+        cx.update(|_, cx| {
+            remote::load(
+                Some(scratch.0.join("s")),
+                Some(scratch.0.join("r")),
+                false,
+                cx,
+            );
+            remote::serve_machine(saved.clone(), connection, &hello, sessions, cx);
+            workspace.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx));
+        });
+        redraw_until(&mut cx, |cx| cx.debug_bounds("sidebar-machine-0").is_some());
+        let machine_y = cx.debug_bounds("sidebar-machine-0").unwrap().origin.y;
+        // The saved local tab lists in the Workspaces rows, above the machine.
+        let local_y = cx
+            .debug_bounds("sidebar-tab-0-0")
+            .expect("the saved local tab lists in Workspaces")
+            .origin
+            .y;
+        assert!(local_y < machine_y, "the local tab is above the machine");
+        // The single saved remote tab doesn't list in Workspaces (nor under
+        // the machine until built); its machine lists its session as a row.
+        assert!(
+            cx.debug_bounds("sidebar-tab-0-1").is_none(),
+            "the single remote tab doesn't list until it is built"
+        );
+        // The saved remote split lists as its tab row with its panes nested
+        // under the machine from the start, never in Workspaces.
+        let split_row = cx
+            .debug_bounds("sidebar-tab-0-2")
+            .expect("the saved split lists as its tab row");
+        assert!(
+            split_row.origin.y > machine_y,
+            "the saved split's tab row lists under the machine, not in Workspaces"
+        );
+        for split in ["sidebar-split-3-0", "sidebar-split-3-1"] {
+            assert!(
+                cx.debug_bounds(split)
+                    .is_some_and(|b| b.origin.y > split_row.origin.y),
+                "{split} doesn't nest under the saved split's tab row"
+            );
+        }
+        let row = cx.debug_bounds("sidebar-remote-session-0-0");
+        assert!(
+            row.is_some_and(|b| b.origin.y > machine_y),
+            "the single session doesn't list under the machine"
+        );
+        for row in ["sidebar-remote-session-0-1", "sidebar-remote-session-0-2"] {
+            assert!(
+                cx.debug_bounds(row).is_none(),
+                "{row} lists the split's sessions as siblings"
+            );
+        }
+        // The classification: only the local saved tab follows this computer.
+        workspace.read_with(&cx, |ws, cx| {
+            let tab = |i: usize| ws.tab_machine(&ws.spaces[0].tabs[i].state, cx);
+            assert_eq!(tab(0), None, "a saved local tab stays local");
+            assert_eq!(tab(1), Some(machine.clone()), "a saved remote tab");
+            assert_eq!(tab(2), Some(machine.clone()), "a saved remote split");
+        });
+        // Built, the single remote tab stays under its machine.
+        let built = cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.ensure_tab_built(0, 1, window, cx))
+        });
+        assert!(built, "the listed agent restores");
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                assert_eq!(
+                    ws.tab_machine(&ws.spaces[0].tabs[1].state, cx),
+                    Some(machine.clone()),
+                    "the built remote tab keeps its machine"
+                );
+                ws.activate(1, window, cx);
+            });
+        });
+        redraw_until(&mut cx, |cx| cx.debug_bounds("sidebar-machine-0").is_some());
+        assert!(
+            cx.debug_bounds("sidebar-tab-0-1").is_none(),
+            "the built remote tab never moves into the local Workspaces rows"
+        );
+        let row = cx.debug_bounds("sidebar-remote-session-0-0");
+        assert!(
+            row.is_some_and(|b| b.origin.y > machine_y),
+            "the built remote tab stays listed under its machine"
+        );
+        // Built, the split lists as one tab row with its panes nested, under
+        // the machine, never in the local Workspaces rows.
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.activate(2, window, cx));
+        });
+        let tab_id = workspace.read_with(&cx, |ws, _| ws.spaces[0].tabs[2].id);
+        let split0 = leaked(format!("sidebar-split-{tab_id}-0"));
+        let split1 = leaked(format!("sidebar-split-{tab_id}-1"));
+        redraw_until(&mut cx, |cx| cx.debug_bounds(split1).is_some());
+        let tab_y = cx
+            .debug_bounds("sidebar-tab-0-2")
+            .expect("the built split lists as its tab row")
+            .origin
+            .y;
+        assert!(
+            tab_y > machine_y,
+            "the split's tab row lists under the machine, not in Workspaces"
+        );
+        let split_y = cx.debug_bounds(split0).unwrap().origin.y;
+        assert!(split_y > tab_y, "the panes nest under the tab row");
+        assert!(
+            cx.debug_bounds("sidebar-remote-session-0-1").is_none()
+                && cx.debug_bounds("sidebar-remote-session-0-2").is_none(),
+            "the split's sessions are not two sibling session rows"
+        );
+        workspace.read_with(&cx, |ws, cx| {
+            assert_eq!(
+                ws.tab_machine(&ws.spaces[0].tabs[2].state, cx),
+                Some(machine.clone()),
+                "the built split keeps its machine"
+            );
+            assert_eq!(
+                ws.accordion_tab_count(0, cx),
+                1,
+                "the local workspace counts only its own tab"
+            );
+        });
+    }
+
+    /// Saved tabs of this computer keep listing in their workspace's rows,
+    /// before and after they are built, and a saved mixed split follows its
+    /// focused (local) pane as a built one does.
+    #[gpui_kit::test]
+    fn saved_local_tabs_stay_in_the_workspaces_rows_and_a_mixed_split_follows_its_focus(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::shared::pane::SplitAxis;
+
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-saved-local-listing-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let root = scratch.0.join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        let saved = SavedMachine::over_ssh(&SshAddress::parse("me@box").unwrap());
+        let machine = saved.fingerprint.clone();
+        let local = |title: &str| SavedPane {
+            kind: PaneKind::Terminal,
+            cwd: root.clone(),
+            path: None,
+            session: None,
+            title: Some(title.into()),
+            served: None,
+            remote: None,
+        };
+        let far = SavedPane {
+            kind: PaneKind::Agent,
+            cwd: root.clone(),
+            path: None,
+            session: None,
+            title: Some("far".into()),
+            served: None,
+            remote: Some(Box::new(SavedRemotePane {
+                machine: machine.clone(),
+                target: MachineItem::Session("far".into()),
+                machine_name: Some(saved.name.clone()),
+            })),
+        };
+        let mut space = Space::new("app".into(), root.clone());
+        space.tabs = vec![
+            Tab {
+                id: 1,
+                pinned: false,
+                state: TabState::Unbuilt(SavedTab {
+                    layout: PaneTree::Leaf(local("local")),
+                    pinned: false,
+                    focused: 0,
+                    stamps: Default::default(),
+                }),
+            },
+            Tab {
+                id: 2,
+                pinned: false,
+                state: TabState::Unbuilt(SavedTab {
+                    layout: PaneTree::Split {
+                        axis: SplitAxis::Horizontal,
+                        ratio: 0.5,
+                        first: Box::new(PaneTree::Leaf(local("near"))),
+                        second: Box::new(PaneTree::Leaf(far)),
+                    },
+                    pinned: false,
+                    focused: 0,
+                    stamps: Default::default(),
+                }),
+            },
+        ];
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        let (connection, _received) = recorded();
+        let hello = serde_json::json!({"type": "hello", "version": 1});
+        cx.update(|_, cx| {
+            remote::load(
+                Some(scratch.0.join("s")),
+                Some(scratch.0.join("r")),
+                false,
+                cx,
+            );
+            remote::serve_machine(
+                saved.clone(),
+                connection,
+                &hello,
+                vec![listed("far", &root)],
+                cx,
+            );
+            workspace.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx));
+        });
+        redraw_until(&mut cx, |cx| cx.debug_bounds("sidebar-machine-0").is_some());
+        let machine_y = cx.debug_bounds("sidebar-machine-0").unwrap().origin.y;
+        workspace.read_with(&cx, |ws, cx| {
+            let tab = |i: usize| ws.tab_machine(&ws.spaces[0].tabs[i].state, cx);
+            assert_eq!(tab(0), None, "a saved local tab stays local");
+            assert_eq!(tab(1), None, "a mixed split focused on its local pane");
+        });
+        for tab in ["sidebar-tab-0-0", "sidebar-tab-0-1"] {
+            let y = cx
+                .debug_bounds(tab)
+                .unwrap_or_else(|| panic!("{tab} doesn't list in Workspaces"))
+                .origin
+                .y;
+            assert!(y < machine_y, "{tab} doesn't list in the Workspaces rows");
+        }
+        let built = cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.ensure_tab_built(0, 1, window, cx))
+        });
+        assert!(built, "the mixed split restores");
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.activate(1, window, cx);
+                assert_eq!(
+                    ws.tab_machine(&ws.spaces[0].tabs[1].state, cx),
+                    None,
+                    "the built mixed split keeps following its local focused pane"
+                );
+                assert_eq!(
+                    ws.accordion_tab_count(0, cx),
+                    2,
+                    "both saved local tabs count in the workspace"
+                );
+            });
+        });
+    }
+
+    /// An unbuilt saved remote split tab lists as one tab row under its
+    /// machine workspace, with its saved panes nested; clicking a nested pane
+    /// row restores that saved split, focusing the clicked pane, instead of
+    /// opening a new single-pane tab.
+    #[gpui_kit::test]
+    fn an_unbuilt_saved_remote_split_groups_under_its_machine_workspace_and_a_pane_click_restores(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::shared::pane::SplitAxis;
+
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-unbuilt-remote-split-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let root = scratch.0.join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        let saved = SavedMachine::over_ssh(&SshAddress::parse("me@box").unwrap());
+        let machine = saved.fingerprint.clone();
+        let leaf = |id: &str| SavedPane {
+            kind: PaneKind::Agent,
+            cwd: root.clone(),
+            path: None,
+            session: None,
+            title: Some(id.into()),
+            served: None,
+            remote: Some(Box::new(SavedRemotePane {
+                machine: machine.clone(),
+                target: MachineItem::Session(id.into()),
+                machine_name: Some(saved.name.clone()),
+            })),
+        };
+        let mut space = Space::new("app".into(), root.clone());
+        space.tabs.push(Tab {
+            id: 1,
+            pinned: false,
+            state: TabState::Unbuilt(SavedTab {
+                layout: PaneTree::Split {
+                    axis: SplitAxis::Horizontal,
+                    ratio: 0.4,
+                    first: Box::new(PaneTree::Leaf(leaf("s1"))),
+                    second: Box::new(PaneTree::Leaf(leaf("s2"))),
+                },
+                pinned: false,
+                focused: 0,
+                stamps: Default::default(),
+            }),
+        });
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        let (connection, _received) = recorded();
+        let hello = serde_json::json!({"type": "hello", "version": 1});
+        let sessions = vec![
+            listed("s1", std::path::Path::new("/srv/app/src")),
+            listed("s2", std::path::Path::new("/srv/app/web")),
+        ];
+        cx.update(|_, cx| {
+            remote::load(
+                Some(scratch.0.join("s")),
+                Some(scratch.0.join("r")),
+                false,
+                cx,
+            );
+            remote::serve_machine(saved.clone(), connection, &hello, sessions, cx);
+            workspace.update(cx, |ws, cx| {
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+                ws.add_machine_space(&machine, "/srv/app", cx);
+            });
+        });
+        redraw_until(&mut cx, |cx| {
+            cx.debug_bounds("machine-workspace-0-0").is_some()
+        });
+        assert!(
+            cx.debug_bounds("machine-workspace-count-0-0-1").is_some(),
+            "the unbuilt split counts once in its machine workspace"
+        );
+        assert!(
+            cx.debug_bounds("machine-workspace-count-0-0-2").is_none(),
+            "the split's sessions do not count as two"
+        );
+        let machine_y = cx.debug_bounds("sidebar-machine-0").unwrap().origin.y;
+        let tab_row = cx
+            .debug_bounds("sidebar-tab-0-0")
+            .expect("the unbuilt split lists as its tab row");
+        assert!(
+            tab_row.origin.y > machine_y,
+            "the tab row lists under its machine, not in the local Workspaces"
+        );
+        assert!(
+            cx.debug_bounds("sidebar-tab-panes-1-2").is_some(),
+            "the tab row carries its pane count badge"
+        );
+        let split0 = cx
+            .debug_bounds("sidebar-split-1-0")
+            .expect("the first saved pane has its nested row");
+        let split1 = cx
+            .debug_bounds("sidebar-split-1-1")
+            .expect("the second saved pane has its nested row");
+        assert!(
+            tab_row.origin.y < split0.origin.y && split0.origin.y < split1.origin.y,
+            "the saved panes nest under the tab row"
+        );
+        for row in [
+            "sidebar-remote-session-0-w0-0",
+            "sidebar-remote-session-0-w0-1",
+        ] {
+            assert!(
+                cx.debug_bounds(row).is_none(),
+                "{row} lists the split's sessions as siblings"
+            );
+        }
+        cx.simulate_click(split1.center(), gpui_kit::Modifiers::none());
+        redraw_until(&mut cx, |cx| {
+            workspace.read_with(cx, |ws, _| ws.spaces[0].tabs[0].state.is_built())
+        });
+        workspace.read_with(&cx, |ws, cx| {
+            assert_eq!(ws.spaces[0].tabs.len(), 1, "no tab was opened by the click");
+            assert_eq!(ws.spaces[0].tabs[0].id, 1);
+            let tab = &ws.spaces[0].tabs[0];
+            assert_eq!(
+                tab.built_tree().map(PaneTree::len),
+                Some(2),
+                "the saved split is restored"
+            );
+            let clicked = ws
+                .remote_session_pane(&machine, "s2", cx)
+                .expect("the clicked saved pane follows its session");
+            assert_eq!(
+                ws.focused_pane(),
+                Some(clicked),
+                "the clicked pane is focused"
+            );
+            assert_eq!(
+                ws.tab_machine(&tab.state, cx),
+                Some(machine.clone()),
+                "the restored tab stays under its machine"
+            );
+        });
+        redraw_until(&mut cx, |cx| cx.debug_bounds("sidebar-tab-0-0").is_some());
+        let restored_tab_y = cx.debug_bounds("sidebar-tab-0-0").unwrap().origin.y;
+        let machine_y = cx.debug_bounds("sidebar-machine-0").unwrap().origin.y;
+        assert!(
+            restored_tab_y > machine_y,
+            "the restored split stays under its machine, not in the local Workspaces"
+        );
+    }
+
+    /// Two unbuilt saved remote split tabs, each under its own machine
+    /// workspace, both group as one tab row with nested panes; clicking one
+    /// machine workspace's tab row restores that split instead of opening a
+    /// new tab.
+    #[gpui_kit::test]
+    fn two_unbuilt_saved_remote_splits_group_in_their_two_machine_workspaces(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::shared::pane::SplitAxis;
+
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-two-unbuilt-remote-splits-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let root = scratch.0.join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        let saved = SavedMachine::over_ssh(&SshAddress::parse("me@box").unwrap());
+        let machine = saved.fingerprint.clone();
+        let leaf = |id: &str| SavedPane {
+            kind: PaneKind::Agent,
+            cwd: root.clone(),
+            path: None,
+            session: None,
+            title: Some(id.into()),
+            served: None,
+            remote: Some(Box::new(SavedRemotePane {
+                machine: machine.clone(),
+                target: MachineItem::Session(id.into()),
+                machine_name: Some(saved.name.clone()),
+            })),
+        };
+        let split = |id: usize, first: &str, second: &str| Tab {
+            id,
+            pinned: false,
+            state: TabState::Unbuilt(SavedTab {
+                layout: PaneTree::Split {
+                    axis: SplitAxis::Horizontal,
+                    ratio: 0.5,
+                    first: Box::new(PaneTree::Leaf(leaf(first))),
+                    second: Box::new(PaneTree::Leaf(leaf(second))),
+                },
+                pinned: false,
+                focused: 0,
+                stamps: Default::default(),
+            }),
+        };
+        let mut space = Space::new("app".into(), root.clone());
+        space.tabs = vec![split(1, "s1", "s2"), split(2, "s3", "s4")];
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        let (connection, _received) = recorded();
+        let hello = serde_json::json!({"type": "hello", "version": 1});
+        let sessions = vec![
+            listed("s1", std::path::Path::new("/srv/app/src")),
+            listed("s2", std::path::Path::new("/srv/app/web")),
+            listed("s3", std::path::Path::new("/srv/tuki/api")),
+            listed("s4", std::path::Path::new("/srv/tuki/ui")),
+        ];
+        cx.update(|_, cx| {
+            remote::load(
+                Some(scratch.0.join("s")),
+                Some(scratch.0.join("r")),
+                false,
+                cx,
+            );
+            remote::serve_machine(saved.clone(), connection, &hello, sessions, cx);
+            workspace.update(cx, |ws, cx| {
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+                ws.add_machine_space(&machine, "/srv/app", cx);
+                ws.add_machine_space(&machine, "/srv/tuki", cx);
+            });
+        });
+        redraw_until(&mut cx, |cx| {
+            cx.debug_bounds("machine-workspace-0-1").is_some()
+        });
+        for w in 0..2 {
+            assert!(
+                cx.debug_bounds(leaked(format!("machine-workspace-count-0-{w}-1")))
+                    .is_some(),
+                "machine workspace {w} counts its unbuilt split once"
+            );
+            assert!(
+                cx.debug_bounds(leaked(format!("machine-workspace-count-0-{w}-2")))
+                    .is_none(),
+                "machine workspace {w} doesn't count the split as two"
+            );
+        }
+        for badge in ["sidebar-tab-panes-1-2", "sidebar-tab-panes-2-2"] {
+            assert!(cx.debug_bounds(badge).is_some(), "{badge} isn't drawn");
+        }
+        for row in [
+            "sidebar-split-1-0",
+            "sidebar-split-1-1",
+            "sidebar-split-2-0",
+            "sidebar-split-2-1",
+        ] {
+            assert!(cx.debug_bounds(row).is_some(), "{row} isn't drawn");
+        }
+        for row in [
+            "sidebar-remote-session-0-w0-0",
+            "sidebar-remote-session-0-w0-1",
+            "sidebar-remote-session-0-w1-0",
+            "sidebar-remote-session-0-w1-1",
+        ] {
+            assert!(
+                cx.debug_bounds(row).is_none(),
+                "{row} lists a split's sessions as siblings"
+            );
+        }
+        let machine_y = cx.debug_bounds("sidebar-machine-0").unwrap().origin.y;
+        for tab in ["sidebar-tab-0-0", "sidebar-tab-0-1"] {
+            let row = cx
+                .debug_bounds(tab)
+                .unwrap_or_else(|| panic!("{tab} doesn't list as a tab row under the machine"));
+            assert!(
+                row.origin.y > machine_y,
+                "{tab} lists under the machine, not in the local Workspaces"
+            );
+        }
+        let second_tab = cx.debug_bounds("sidebar-tab-0-1").unwrap();
+        cx.simulate_click(second_tab.center(), gpui_kit::Modifiers::none());
+        redraw_until(&mut cx, |cx| {
+            workspace.read_with(cx, |ws, _| ws.spaces[0].tabs[1].state.is_built())
+        });
+        workspace.read_with(&cx, |ws, cx| {
+            assert_eq!(ws.spaces[0].tabs.len(), 2, "no tab was opened by the click");
+            assert_eq!(ws.spaces[0].tabs[1].id, 2);
+            assert_eq!(
+                ws.spaces[0].tabs[1].built_tree().map(PaneTree::len),
+                Some(2),
+                "the clicked unbuilt split is restored"
+            );
+            assert_eq!(
+                ws.tab_machine(&ws.spaces[0].tabs[1].state, cx),
+                Some(machine.clone()),
+                "the restored split stays under its machine"
+            );
+        });
     }
 }

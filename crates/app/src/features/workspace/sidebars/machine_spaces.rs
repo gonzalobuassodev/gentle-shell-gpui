@@ -668,7 +668,21 @@ impl Workspace {
             return (Vec::new(), listing);
         }
         let machine = saved.fingerprint.as_str();
-        let placed = self.place_in_machine_spaces(machine, &spaces, &listing.sessions, cx);
+        let mut placed = self.place_in_machine_spaces(machine, &spaces, &listing.sessions, cx);
+        // A split local tab holding more than one listed session lists once,
+        // where its first listed session lists.
+        let mut tab_placement: HashMap<usize, Placement> = HashMap::new();
+        for ((id, _, _), placement) in listing.sessions.iter().zip(placed.iter_mut()) {
+            let Some((_, _, tab_id)) = self.split_tab_holding(machine, id, cx) else {
+                continue;
+            };
+            match tab_placement.get(&tab_id) {
+                Some(first) => *placement = *first,
+                None => {
+                    tab_placement.insert(tab_id, *placement);
+                }
+            }
+        }
         let (open_placed, detached_placed) =
             self.place_shells_in_machine_spaces(machine, &spaces, &listing, cx);
         let mut nested: Vec<MachineList> = std::iter::repeat_with(MachineList::default)
@@ -857,6 +871,9 @@ impl Workspace {
         let fold_label =
             language::text(cx, "workspace.machines.toggle_sessions").replace("{}", &space.name);
         let (machine, root) = (space.machine.clone(), space.root.clone());
+        let count = self.session_row_count(saved, &inside.sessions, cx)
+            + inside.open.len()
+            + inside.detached.len();
         let row = h_flex()
             .id(SharedString::from(format!("machine-workspace-{ix}-{w}")))
             .role(Role::Button)
@@ -925,11 +942,12 @@ impl Workspace {
             })
             .child(
                 div()
+                    .debug_selector(move || format!("machine-workspace-count-{ix}-{w}-{count}"))
                     .flex_none()
                     .font_family(ui::mono())
                     .text_size(ui::code_rems(ui::SIDEBAR_METADATA_SIZE))
                     .text_color(ui::faint())
-                    .child(inside.len().to_string()),
+                    .child(count.to_string()),
             )
             .when(connected, |d| {
                 let new_label = language::text(cx, "workspace.sidebar.new_agent_or_terminal");
@@ -1011,21 +1029,8 @@ impl Workspace {
                 open: open_shells,
                 detached,
             } = inside;
-            for (n, (id, title, status)) in sessions.into_iter().enumerate() {
-                let at = SessionRef {
-                    machine: saved.fingerprint.clone(),
-                    machine_name: saved.name.clone(),
-                    session: id,
-                    title,
-                };
-                guide = guide.child(self.remote_session_row(
-                    format!("{ix}-w{w}-{n}"),
-                    at,
-                    status,
-                    None,
-                    cx,
-                ));
-            }
+            let prefix = format!("{ix}-w{w}-");
+            guide = guide.children(self.session_rows(saved, sessions, &prefix, cx));
             let mut shells: Vec<AnyElement> = Vec::new();
             for (pane, title) in open_shells {
                 shells.push(self.open_terminal_row(pane, title, cx).into_any_element());

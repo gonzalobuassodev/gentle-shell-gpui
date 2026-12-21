@@ -238,13 +238,16 @@ impl Workspace {
                 },
             )
             .when(tab.panes > 1, |d| {
+                let panes = tab.panes;
+                let tab_id = tab.id;
                 d.child(
                     div()
+                        .debug_selector(move || format!("sidebar-tab-panes-{tab_id}-{panes}"))
                         .flex_none()
                         .font_family(ui::mono())
                         .text_size(ui::code_rems(ui::SIDEBAR_METADATA_SIZE))
                         .text_color(ui::faint())
-                        .child(tab.panes.to_string()),
+                        .child(panes.to_string()),
                 )
             })
             .child(
@@ -323,10 +326,10 @@ impl Workspace {
                 } else {
                     ui::muted()
                 };
+                let selector = format!("sidebar-split-{tab_id}-{index}");
                 h_flex()
-                    .id(SharedString::from(format!(
-                        "sidebar-split-{tab_id}-{index}"
-                    )))
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
                     .role(Role::Tab)
                     .aria_label(title.clone())
                     .aria_selected(selected)

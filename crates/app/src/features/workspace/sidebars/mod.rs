@@ -441,11 +441,88 @@ impl Workspace {
     /// The machine (its key) whose session a tab follows: such a tab lists
     /// under that machine, not under its workspace.
     pub(in super::super) fn tab_machine(&self, state: &TabState, cx: &App) -> Option<String> {
-        let TabState::Built { focused, .. } = state else {
-            return None;
-        };
-        let session = self.panes.get(focused)?.session.as_ref()?.read(cx);
-        session.remote_session().map(|at| at.machine.clone())
+        match state {
+            TabState::Built { focused, .. } => {
+                let session = self.panes.get(focused)?.session.as_ref()?.read(cx);
+                session.remote_session().map(|at| at.machine.clone())
+            }
+            // A saved tab not built yet follows the machine its saved focused
+            // pane does, so a restored remote tab lists under that machine
+            // from the start instead of under its local workspace.
+            TabState::Unbuilt(_) => state
+                .saved_focused()?
+                .remote
+                .as_ref()
+                .map(|remote| remote.machine.clone()),
+        }
+    }
+
+    /// One of workspace `index`'s tabs as the sidebar draws it: a built one
+    /// with its panes' titles and state, an unbuilt one from what was saved
+    /// (idle, no live pane). `shown` marks the tab on screen; `failed` lists
+    /// this machine's stopped sessions.
+    pub(super) fn sidebar_tab_entry(
+        &self,
+        index: usize,
+        i: usize,
+        shown: bool,
+        failed: &[String],
+        cx: &App,
+    ) -> Option<TabEntry> {
+        let tab = self.spaces.get(index)?.tabs.get(i)?;
+        Some(match &tab.state {
+            TabState::Unbuilt(saved) => {
+                let focused = tab.state.saved_focused();
+                TabEntry {
+                    space: index,
+                    index: i,
+                    id: tab.id,
+                    pane: None,
+                    title: focused
+                        .map(|pane| saved_title(pane, cx))
+                        .unwrap_or_default(),
+                    kind: focused.map_or(PaneKind::Agent, |p| p.kind),
+                    shown,
+                    pinned: tab.pinned,
+                    running: false,
+                    needs_you: false,
+                    failed: false,
+                    asleep: self.tab_asleep(tab, cx),
+                    panes: saved.layout.len(),
+                    todo: None,
+                }
+            }
+            TabState::Built { tree, focused, .. } => {
+                let leaves = tree.leaves();
+                TabEntry {
+                    space: index,
+                    index: i,
+                    id: tab.id,
+                    pane: Some(*focused),
+                    title: self.pane_title(*focused),
+                    kind: self
+                        .panes
+                        .get(focused)
+                        .map_or(PaneKind::Agent, |p| p.item.kind),
+                    shown,
+                    pinned: tab.pinned,
+                    running: self.tab_running(tab),
+                    needs_you: leaves
+                        .iter()
+                        .any(|pane| self.panes.get(pane).is_some_and(|p| p.needs_you)),
+                    failed: leaves.iter().any(|pane| {
+                        self.panes
+                            .get(pane)
+                            .and_then(|p| p.session.as_ref())
+                            .and_then(|session| session.read(cx).served())
+                            .is_some_and(|served| failed.iter().any(|id| id == served))
+                    }),
+                    asleep: self.tab_asleep(tab, cx),
+                    panes: leaves.len(),
+                    todo: self.tab_todo(tab),
+                }
+            }
+        })
     }
 
     /// The tabs of workspace `index`: built ones with their panes' titles and
@@ -458,67 +535,11 @@ impl Workspace {
         };
         let current = index == self.current && self.selected_machine.is_none();
         let failed = self.failed_here(cx);
-        let mut entries: Vec<Option<TabEntry>> = space
-            .tabs
-            .iter()
-            .enumerate()
-            .map(|(i, tab)| {
+        let mut entries: Vec<Option<TabEntry>> = (0..space.tabs.len())
+            .map(|i| {
                 let shown = current && i == space.active;
-                match &tab.state {
-                    TabState::Unbuilt(saved) => {
-                        let focused = tab.state.saved_focused();
-                        TabEntry {
-                            space: index,
-                            index: i,
-                            id: tab.id,
-                            pane: None,
-                            title: focused
-                                .map(|pane| saved_title(pane, cx))
-                                .unwrap_or_default(),
-                            kind: focused.map_or(PaneKind::Agent, |p| p.kind),
-                            shown,
-                            pinned: tab.pinned,
-                            running: false,
-                            needs_you: false,
-                            failed: false,
-                            asleep: self.tab_asleep(tab, cx),
-                            panes: saved.layout.len(),
-                            todo: None,
-                        }
-                    }
-                    TabState::Built { tree, focused, .. } => {
-                        let leaves = tree.leaves();
-                        TabEntry {
-                            space: index,
-                            index: i,
-                            id: tab.id,
-                            pane: Some(*focused),
-                            title: self.pane_title(*focused),
-                            kind: self
-                                .panes
-                                .get(focused)
-                                .map_or(PaneKind::Agent, |p| p.item.kind),
-                            shown,
-                            pinned: tab.pinned,
-                            running: self.tab_running(tab),
-                            needs_you: leaves
-                                .iter()
-                                .any(|pane| self.panes.get(pane).is_some_and(|p| p.needs_you)),
-                            failed: leaves.iter().any(|pane| {
-                                self.panes
-                                    .get(pane)
-                                    .and_then(|p| p.session.as_ref())
-                                    .and_then(|session| session.read(cx).served())
-                                    .is_some_and(|served| failed.iter().any(|id| id == served))
-                            }),
-                            asleep: self.tab_asleep(tab, cx),
-                            panes: leaves.len(),
-                            todo: self.tab_todo(tab),
-                        }
-                    }
-                }
+                self.sidebar_tab_entry(index, i, shown, &failed, cx)
             })
-            .map(Some)
             .collect();
         // Another machine's tabs list under it, not here; `entries` stays
         // indexed by tab, as the display order reads it.
