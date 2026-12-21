@@ -1,9 +1,11 @@
 //! What a split beside a pane opens, from what that pane is: a pane of this
-//! computer splits into another of its own kind here, while a pane following
+//! computer splits into another of its own kind here, a pane following
 //! another machine's session splits into a new agent session there, in the
-//! folder that session works in, never into one of this computer's
-//! (`gentle-shell-gpui#1372`). Another machine's terminal and its files have
-//! nothing of this computer to open beside them.
+//! folder that session works in, and another machine's terminal splits into
+//! another terminal of that machine, in the folder that machine lists for
+//! its shell — never into one of this computer's (`gentle-shell-gpui#1372`,
+//! `gentle-shell-gpui#1`). Another machine's files have nothing of this
+//! computer to open beside them.
 
 use std::path::PathBuf;
 
@@ -23,11 +25,11 @@ pub enum SplitKind {
     Tower,
 }
 
-/// Another machine's session a pane follows: the machine's key, and the
-/// folder of that session there as that machine lists it (`None` when it
-/// doesn't list one).
+/// Another machine's place a pane works in: the machine's key, and the
+/// folder there as that machine lists it for that session or that shell
+/// (`None` when it doesn't list one).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RemoteSession {
+pub struct RemoteSite {
     pub machine: String,
     pub folder: Option<String>,
 }
@@ -40,35 +42,49 @@ pub struct SplitFacts {
     pub cwd: PathBuf,
     /// The file of this computer's it shows, when it shows one.
     pub file: Option<PathBuf>,
-    /// Whether it is a terminal of another machine's.
-    pub remote_terminal: bool,
+    /// Another machine's terminal it shows, when it shows one: its machine
+    /// and the folder that machine lists for that shell.
+    pub remote_terminal: Option<RemoteSite>,
     /// Whether it shows another machine's file or its changes.
     pub remote_file: bool,
     /// Another machine's session it follows, when it follows one.
-    pub remote_session: Option<RemoteSession>,
+    pub remote_session: Option<RemoteSite>,
 }
 
 /// What a split beside a pane opens.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SplitPlan {
-    /// Nothing: another machine's terminal or file has no pane of this
-    /// computer to open beside it.
+    /// Nothing: another machine's file has no pane of this computer to open
+    /// beside it.
     Nothing,
     /// A pane of this computer's, of `kind` in `target` (the pane's file for
     /// a file pane, else its folder).
     Local { kind: SplitKind, target: PathBuf },
-    /// A new agent session on `machine` in `folder` there: the folder its
-    /// session works in, else the account's home.
-    Remote { machine: String, folder: String },
+    /// A new pane of `kind` on `machine` in `folder` there: a terminal for
+    /// another machine's terminal, a new agent session for its session; the
+    /// folder that session or shell works in, else the account's home.
+    Remote {
+        kind: SplitKind,
+        machine: String,
+        folder: String,
+    },
 }
 
 /// What splitting `pane` opens.
 pub fn plan(pane: &SplitFacts) -> SplitPlan {
-    if pane.remote_terminal || pane.remote_file {
+    if let Some(at) = &pane.remote_terminal {
+        return SplitPlan::Remote {
+            kind: SplitKind::Terminal,
+            machine: at.machine.clone(),
+            folder: at.folder.clone().unwrap_or_else(|| HOME.to_string()),
+        };
+    }
+    if pane.remote_file {
         return SplitPlan::Nothing;
     }
     if let Some(at) = &pane.remote_session {
         return SplitPlan::Remote {
+            kind: SplitKind::Agent,
             machine: at.machine.clone(),
             folder: at.folder.clone().unwrap_or_else(|| HOME.to_string()),
         };
@@ -95,7 +111,7 @@ mod tests {
             kind,
             cwd: PathBuf::from("/home/me/app"),
             file: None,
-            remote_terminal: false,
+            remote_terminal: None,
             remote_file: false,
             remote_session: None,
         }
@@ -105,11 +121,23 @@ mod tests {
     /// computer's folder, which is never where the new session runs.
     fn elsewhere(folder: Option<&str>) -> SplitFacts {
         SplitFacts {
-            remote_session: Some(RemoteSession {
+            remote_session: Some(RemoteSite {
                 machine: "SHA256:studio".into(),
                 folder: folder.map(str::to_string),
             }),
             ..here(SplitKind::Agent)
+        }
+    }
+
+    /// A pane showing another machine's terminal, in the folder that machine
+    /// lists for its shell (`None` when it lists none).
+    fn terminal_there(folder: Option<&str>) -> SplitFacts {
+        SplitFacts {
+            remote_terminal: Some(RemoteSite {
+                machine: "SHA256:studio".into(),
+                folder: folder.map(str::to_string),
+            }),
+            ..here(SplitKind::Terminal)
         }
     }
 
@@ -161,6 +189,7 @@ mod tests {
         assert_eq!(
             plan(&elsewhere(Some("/home/me/app"))),
             SplitPlan::Remote {
+                kind: SplitKind::Agent,
                 machine: "SHA256:studio".into(),
                 folder: "/home/me/app".into()
             }
@@ -168,21 +197,40 @@ mod tests {
         assert_eq!(
             plan(&elsewhere(None)),
             SplitPlan::Remote {
+                kind: SplitKind::Agent,
                 machine: "SHA256:studio".into(),
                 folder: HOME.into()
             }
         );
     }
 
-    /// Another machine's terminal and its files have no pane of this
-    /// computer to open beside them: nothing splits.
+    /// Another machine's terminal splits into another terminal of that same
+    /// machine, in the folder that machine lists for the shell it shows,
+    /// else in that machine's home — never into a pane of this computer's.
     #[test]
-    fn another_machines_terminal_and_file_split_into_nothing() {
-        let terminal = SplitFacts {
-            remote_terminal: true,
-            ..here(SplitKind::Terminal)
-        };
-        assert_eq!(plan(&terminal), SplitPlan::Nothing);
+    fn another_machines_terminal_splits_into_a_terminal_there() {
+        assert_eq!(
+            plan(&terminal_there(Some("/srv/app"))),
+            SplitPlan::Remote {
+                kind: SplitKind::Terminal,
+                machine: "SHA256:studio".into(),
+                folder: "/srv/app".into()
+            }
+        );
+        assert_eq!(
+            plan(&terminal_there(None)),
+            SplitPlan::Remote {
+                kind: SplitKind::Terminal,
+                machine: "SHA256:studio".into(),
+                folder: HOME.into()
+            }
+        );
+    }
+
+    /// Another machine's file or diff has no pane of this computer to open
+    /// beside it: nothing splits.
+    #[test]
+    fn another_machines_file_splits_into_nothing() {
         let file = SplitFacts {
             remote_file: true,
             file: Some(PathBuf::from("/home/me/app/a.txt")),
