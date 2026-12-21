@@ -323,10 +323,10 @@ impl Workspace {
                 } else {
                     ui::muted()
                 };
+                let selector = format!("sidebar-split-{tab_id}-{index}");
                 h_flex()
-                    .id(SharedString::from(format!(
-                        "sidebar-split-{tab_id}-{index}"
-                    )))
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
                     .role(Role::Tab)
                     .aria_label(title.clone())
                     .aria_selected(selected)
