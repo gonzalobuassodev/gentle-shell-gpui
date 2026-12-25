@@ -23,7 +23,7 @@ use crate::features::explorer::{ExplorerEvent, ExplorerView};
 use crate::features::remote::{
     self, MachineState, SavedMachine, SessionRef, StartTerminal, TerminalInfo,
 };
-use crate::features::terminal::INITIAL_GRID;
+use crate::features::terminal::{INITIAL_GRID, TerminalView};
 use crate::features::workspaces::{
     Badge, MachineItem, SavedMachinePin, SavedMachineWorkspace, unique_name,
 };
@@ -969,6 +969,22 @@ impl Workspace {
         );
         // Folded, its sessions' most urgent state stays visible on the row.
         let tone = tone.filter(|_| !open);
+        let open_views: Vec<(PaneId, &TerminalView)> = inside
+            .open
+            .iter()
+            .filter_map(|(pane, _)| {
+                let terminal = self.panes.get(pane)?.terminal_view()?.read(cx);
+                Some((*pane, terminal))
+            })
+            .collect();
+        let count = inside.sessions.len()
+            + self.terminal_row_count(
+                saved.fingerprint.as_str(),
+                &inside.sessions,
+                &open_views,
+                &inside.detached,
+                cx,
+            );
         let indicator = super::tone_status(tone, cx.reduce_motion());
         let (machine, root) = (space.machine.clone(), space.root.clone());
         let row = h_flex()
@@ -1044,11 +1060,12 @@ impl Workspace {
             }))
             .child(
                 div()
+                    .debug_selector(move || format!("machine-workspace-count-{ix}-{w}-{count}"))
                     .flex_none()
                     .font_family(ui::mono())
                     .text_size(ui::code_rems(ui::SIDEBAR_METADATA_SIZE))
                     .text_color(ui::faint())
-                    .child(inside.len().to_string()),
+                    .child(count.to_string()),
             )
             .when(connected, |d| {
                 let new_label = language::text(cx, "workspace.sidebar.new_agent_or_terminal");
@@ -1137,20 +1154,18 @@ impl Workspace {
                 open: open_shells,
                 detached,
             } = inside;
-            for (n, session) in sessions.into_iter().enumerate() {
+            for (n, session) in sessions.iter().enumerate() {
                 let at = session.at(saved);
                 guide = guide.child(self.remote_session_row(
                     format!("{ix}-w{w}-{n}"),
                     at,
-                    session.status,
+                    session.status.clone(),
                     None,
                     cx,
                 ));
             }
-            let mut shells: Vec<AnyElement> = Vec::new();
-            for (pane, title) in open_shells {
-                shells.push(self.open_terminal_row(pane, title, cx).into_any_element());
-            }
+            let mut shells =
+                self.terminal_rows(saved.fingerprint.as_str(), &sessions, open_shells, cx);
             for info in detached {
                 let row = self.detached_terminal_row(&saved.fingerprint, info, cx);
                 shells.push(row.into_any_element());
@@ -3186,6 +3201,102 @@ mod tests {
             "open-relay-terminal",
             "machine-workspace-terminal-0-0-0"
         ));
+    }
+
+    /// A split tab holding two remote terminals whose folders land in one
+    /// machine workspace lists there as one tab row with its two panes
+    /// nested under it, not as two sibling terminal rows, and counts once.
+    #[gpui_kit::test]
+    fn a_split_remote_terminal_tab_groups_under_one_machine_workspace(cx: &mut TestAppContext) {
+        use super::super::super::SplitAxis;
+        use remote::TestTerminalConnections;
+        use serde_json::json;
+
+        fn leaked(text: String) -> &'static str {
+            Box::leak(text.into_boxed_str())
+        }
+
+        cx.executor().allow_parking();
+        let (workspace, mut cx, saved, _scratch, _received) =
+            served_with(cx, "split-in-workspace", Vec::new(), true);
+        let mut hello = pi_rpc::remote::plain::hello();
+        hello["terminalSessions"] = true.into();
+        let (desktop, _shell_peer) = relay_pair();
+        cx.update(|window, cx| {
+            remote::set_terminal_list(&saved.fingerprint, shells(&[("shell", "/srv/app/src")]), cx);
+            cx.set_global(TestTerminalConnections::default());
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/srv/app", cx);
+                ws.show_relay_terminal(
+                    saved.fingerprint.clone(),
+                    "box · shell".into(),
+                    remote::RelayTerminal::for_test(desktop, "shell"),
+                    None,
+                    window,
+                    cx,
+                );
+            });
+        });
+        let (second_desktop, second_relay) = relay_pair();
+        cx.update(|_, cx| {
+            cx.global_mut::<TestTerminalConnections>()
+                .0
+                .push_back((second_desktop, hello));
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.split(SplitAxis::Horizontal, None, false, window, cx)
+            });
+        });
+        let open = next_record(&mut cx, &second_relay);
+        assert_eq!(open["type"], "terminal_open");
+        assert_eq!(open["cwd"], "/srv/app/src");
+        second_relay
+            .send(&json!({"type":"terminal_opened", "id": open["id"], "terminal":"split"}))
+            .unwrap();
+        redraw_until(&mut cx, |cx| {
+            workspace.read_with(cx, |ws, cx| {
+                ws.relay_terminal_pane(&saved.fingerprint, "split", cx)
+                    .is_some()
+            })
+        });
+        cx.update(|_, cx| {
+            remote::set_terminal_list(
+                &saved.fingerprint,
+                shells(&[("shell", "/srv/app/src"), ("split", "/srv/app/web")]),
+                cx,
+            )
+        });
+        draw(&mut cx);
+        let tab_id = workspace.read_with(&cx, |ws, _| ws.tab().unwrap().id);
+        assert!(
+            cx.debug_bounds("open-relay-terminal").is_none(),
+            "the split's terminals are not two sibling terminal rows"
+        );
+        let tab_row = cx
+            .debug_bounds("sidebar-tab-0-0")
+            .expect("the split lists as one tab row in its machine workspace");
+        let split0 = cx
+            .debug_bounds(leaked(format!("sidebar-split-{tab_id}-0")))
+            .expect("the first pane has its nested row");
+        let split1 = cx
+            .debug_bounds(leaked(format!("sidebar-split-{tab_id}-1")))
+            .expect("the second pane has its nested row");
+        let workspace_row = cx.debug_bounds("machine-workspace-0-0").unwrap();
+        assert!(
+            cx.debug_bounds("machine-workspace-count-0-0-1").is_some(),
+            "the split counts once in its machine workspace"
+        );
+        assert!(
+            cx.debug_bounds("machine-workspace-count-0-0-2").is_none(),
+            "the split's two terminals do not count as two in its machine workspace"
+        );
+        assert!(
+            workspace_row.origin.y < tab_row.origin.y
+                && tab_row.origin.y < split0.origin.y
+                && split0.origin.y < split1.origin.y,
+            "the panes nest under the tab row inside the machine workspace"
+        );
     }
 
     /// Drag the row `from` and drop it on the row `onto`, as a person does.

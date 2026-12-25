@@ -121,10 +121,10 @@ impl Workspace {
             .collect()
     }
 
-    /// How many terminal rows `terminal_rows` draws for `machine`: a split
-    /// tab holding its relay terminals counts once, and a split tab its
-    /// session rows already represent counts none.
-    fn terminal_row_count(
+    /// How many terminal rows `machine` lists: a split tab holding its
+    /// relay terminals counts once, and a split tab its session rows
+    /// already represent counts none; every detached shell is its own row.
+    pub(super) fn terminal_row_count(
         &self,
         machine: &str,
         sessions: &[ListedSession],
@@ -157,7 +157,7 @@ impl Workspace {
     /// relay terminals draws once as its tab row with its panes nested
     /// under it, in tree order; a split tab its session rows already
     /// represent draws none; every other shell keeps its terminal row.
-    fn terminal_rows(
+    pub(super) fn terminal_rows(
         &self,
         machine: &str,
         sessions: &[ListedSession],
@@ -252,6 +252,7 @@ impl Workspace {
                         .collect(),
                     detached,
                 };
+                // A split tab of relay terminals counts once, not per pane.
                 let total = listing.sessions.len()
                     + self.terminal_row_count(
                         fingerprint,
@@ -374,6 +375,8 @@ impl Workspace {
                     .debug_selector(|| "machine-no-sessions".into()),
                 );
             }
+            // A split tab of this machine's relay terminals lists once, as
+            // its tab row with its panes nested under it.
             let shells = self.terminal_rows(&saved.fingerprint, &sessions, open, cx);
             // The sessions no workspace holds group by the folder each one
             // runs in on that machine, as this computer's group by
