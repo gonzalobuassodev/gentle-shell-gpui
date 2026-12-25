@@ -121,22 +121,23 @@ impl Workspace {
             .collect()
     }
 
-    /// How many terminal rows `terminal_rows` draws for `machine`: a split
-    /// tab holding its relay terminals counts once, and a split tab its
-    /// session rows already represent counts none.
-    fn terminal_row_count(
+    /// How many terminal rows `machine` lists: a split tab holding its
+    /// relay terminals counts once, and a split tab its session rows
+    /// already represent counts none; every detached shell is its own row.
+    pub(super) fn terminal_row_count(
         &self,
         machine: &str,
-        sessions: &[pi_rpc::remote::relay::SessionInfo],
-        open: &[(PaneId, &TerminalView)],
-        detached: &[&TerminalInfo],
+        sessions: &[ListedSession],
+        open: impl IntoIterator<Item = PaneId>,
+        detached: usize,
         cx: &App,
     ) -> usize {
-        let session_tabs = self.session_tabs(machine, sessions.iter().map(|info| &info.id), cx);
+        let session_tabs =
+            self.session_tabs(machine, sessions.iter().map(|session| &session.id), cx);
         let mut counted_tabs = std::collections::HashSet::new();
         let mut count = 0;
-        for (pane, _) in open {
-            match self.split_tab_of_pane(*pane) {
+        for pane in open {
+            match self.split_tab_of_pane(pane) {
                 Some((_, _, tab_id)) => {
                     if session_tabs.contains(&tab_id) {
                         continue;
@@ -148,23 +149,22 @@ impl Workspace {
                 None => count += 1,
             }
         }
-        // A saved tab holds no relay terminal, so a detached shell is
-        // always its own row.
-        count + detached.len()
+        count + detached
     }
 
     /// `machine`'s open relay shells as sidebar rows: a split tab holding
     /// relay terminals draws once as its tab row with its panes nested
     /// under it, in tree order; a split tab its session rows already
     /// represent draws none; every other shell keeps its terminal row.
-    fn terminal_rows(
+    pub(super) fn terminal_rows(
         &self,
         machine: &str,
-        sessions: &[(String, String, Option<SessionStatus>)],
+        sessions: &[ListedSession],
         open: Vec<(PaneId, SharedString)>,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let session_tabs = self.session_tabs(machine, sessions.iter().map(|(id, _, _)| id), cx);
+        let session_tabs =
+            self.session_tabs(machine, sessions.iter().map(|session| &session.id), cx);
         let mut rendered_tabs = std::collections::HashSet::new();
         let mut rows = Vec::new();
         for (pane, title) in open {
@@ -245,9 +245,14 @@ impl Workspace {
                     .cloned()
                     .collect();
                 // A split tab of relay terminals counts once, not per pane.
-                let refs: Vec<&TerminalInfo> = detached.iter().collect();
                 let total = machine.sessions.len()
-                    + self.terminal_row_count(fingerprint, &machine.sessions, open, &refs, cx);
+                    + self.terminal_row_count(
+                        fingerprint,
+                        &sessions,
+                        open.iter().map(|(pane, _)| *pane),
+                        detached.len(),
+                        cx,
+                    );
                 let listing = MachineList {
                     sessions,
                     open: open
@@ -372,21 +377,7 @@ impl Workspace {
             }
             // A split tab of this machine's relay terminals lists once, as
             // its tab row with its panes nested under it.
-            let shells = self.terminal_rows(
-                &saved.fingerprint,
-                &sessions
-                    .iter()
-                    .map(|session| {
-                        (
-                            session.id.clone(),
-                            session.title.clone(),
-                            session.status.clone(),
-                        )
-                    })
-                    .collect::<Vec<_>>(),
-                open,
-                cx,
-            );
+            let shells = self.terminal_rows(&saved.fingerprint, &sessions, open, cx);
             // The sessions no workspace holds group by the folder each one
             // runs in on that machine, as this computer's group by
             // workspace; the ones
