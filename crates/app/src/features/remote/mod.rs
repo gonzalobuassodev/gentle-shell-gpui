@@ -69,7 +69,7 @@ pub use machines::{
 #[cfg(test)]
 pub(crate) use machines::{reconnect, serve_machine};
 #[cfg(all(test, unix))]
-pub(crate) use machines::{run_over, serve_this_machine, set_this_machine};
+pub(crate) use machines::{run_over, serve_this_machine, set_machine_state, set_this_machine};
 pub use runner::Runner;
 #[cfg(test)]
 pub(crate) use terminals::TestTerminalConnections;
@@ -362,6 +362,24 @@ pub fn get(cx: &App) -> Option<&Remote> {
     cx.try_global::<Remote>()
 }
 
+/// Whether the machine whose key is `fingerprint` last listed session
+/// `session` as stopped, failing; like [`asleep`], also while it is out of
+/// reach.
+pub fn failed(fingerprint: &str, session: &str, cx: &App) -> bool {
+    get(cx)
+        .and_then(|remote| {
+            let mut machines = remote.machines().iter();
+            machines.find(|machine| machine.saved.fingerprint == fingerprint)
+        })
+        .is_some_and(|machine| {
+            machine.sessions.iter().any(|listed| {
+                listed.id == session
+                    && listed.activity == Some(wire::Activity::Error)
+                    && !listed.hibernated
+            })
+        })
+}
+
 /// Where this machine listens for other machines; `None` while it doesn't.
 pub fn listening(cx: &App) -> Option<SocketAddr> {
     get(cx)?.listening()
@@ -470,6 +488,21 @@ impl Remote {
     /// The machines this computer reaches, in the order they were added.
     pub fn machines(&self) -> &[Machine] {
         &self.machines.list
+    }
+
+    /// The machine whose key is `fingerprint` was removed here while the
+    /// app runs and isn't back in the list. One merely disconnected, not
+    /// read yet, or gone from the host's list wasn't.
+    pub fn forgot_machine(&self, fingerprint: &str) -> bool {
+        self.machines
+            .forgotten
+            .iter()
+            .any(|gone| gone == fingerprint)
+            && !self
+                .machines
+                .list
+                .iter()
+                .any(|machine| machine.saved.fingerprint == fingerprint)
     }
 
     /// Why the machine list could not be read or saved.
