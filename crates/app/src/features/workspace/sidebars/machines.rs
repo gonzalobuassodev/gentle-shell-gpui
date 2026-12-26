@@ -140,6 +140,15 @@ impl Workspace {
                         .collect(),
                     detached,
                 };
+                // A split tab of relay terminals counts once, not per pane.
+                let total = listing.sessions.len()
+                    + self.terminal_row_count(
+                        &machine.saved,
+                        &listing.sessions,
+                        &listing.open,
+                        &listing.detached,
+                        cx,
+                    );
                 (named
                     || self.machine_spaces.named_on(fingerprint, found)
                     || !listing.clone().matching(found).is_empty()
@@ -153,7 +162,7 @@ impl Workspace {
                     (
                         machine.saved.clone(),
                         machine.state.clone(),
-                        listing.len(),
+                        total,
                         listing,
                         machine.supports_terminals(),
                         machine.inventory_known(),
@@ -921,6 +930,7 @@ impl Workspace {
                     .font_family(ui::mono())
                     .text_size(ui::code_rems(ui::SIDEBAR_METADATA_SIZE))
                     .text_color(ui::faint())
+                    .debug_selector(|| format!("sidebar-machine-count-{ix}-{sessions}"))
                     .child(sessions.to_string()),
             )
             // Its sessions and shells dragged here list in its own list.
@@ -1664,6 +1674,114 @@ pub(super) mod launcher_tests {
         });
         assert!(cx.debug_bounds("open-relay-terminal").is_none());
         assert!(cx.debug_bounds("detached-relay-terminal").is_none());
+    }
+
+    /// A split tab holding two remote terminals of one machine lists in
+    /// that machine's sidebar as one tab row with its two panes nested in
+    /// tree order, counts once in the machine's row, and a pane row reveals
+    /// its pane.
+    #[gpui_kit::test]
+    fn a_split_remote_terminal_tab_lists_as_one_tab_with_its_panes_nested(cx: &mut TestAppContext) {
+        use super::super::super::SplitAxis;
+        use serde_json::json;
+
+        fn leaked(text: String) -> &'static str {
+            Box::leak(text.into_boxed_str())
+        }
+
+        cx.executor().allow_parking();
+        let dir = Scratch(std::env::temp_dir().join(format!(
+            "gentle-relay-split-group-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let mut space = Space::new("app".into(), dir.0.clone());
+        space.sidebar_expanded = true;
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        let (studio, hello, _follower) = studio_with_terminals(&mut cx, &dir, Vec::new());
+        let (desktop, _shell_peer) = relay_pair();
+        cx.update(|window, cx| {
+            remote::set_terminal_list(
+                &studio.fingerprint,
+                vec![TerminalInfo {
+                    terminal: "shell".into(),
+                    cwd: "/srv/app".into(),
+                }],
+                cx,
+            );
+            workspace.update(cx, |ws, cx| {
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+                ws.show_relay_terminal(
+                    studio.fingerprint.clone(),
+                    "studio · ~/srv/app".into(),
+                    remote::RelayTerminal::for_test(desktop, "shell"),
+                    None,
+                    window,
+                    cx,
+                );
+            });
+        });
+        let relay = queue_terminal(&mut cx, &hello);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.split(SplitAxis::Horizontal, None, false, window, cx)
+            });
+        });
+        let open = next_record(&mut cx, &relay);
+        assert_eq!(open["type"], "terminal_open");
+        assert_eq!(open["cwd"], "/srv/app");
+        relay
+            .send(&json!({"type":"terminal_opened", "id": open["id"], "terminal":"split"}))
+            .unwrap();
+        redraw_until(&mut cx, |cx| {
+            workspace.read_with(cx, |ws, cx| {
+                ws.relay_terminal_pane(&studio.fingerprint, "split", cx)
+                    .is_some()
+            })
+        });
+        let (tab_id, first, second) = workspace.read_with(&cx, |ws, _| {
+            let tab = ws.tab().unwrap();
+            let leaves = tab.leaves();
+            assert_eq!(leaves.len(), 2, "the split holds both terminals in one tab");
+            (tab.id, leaves[0], leaves[1])
+        });
+        redraw_until(&mut cx, |cx| cx.debug_bounds("sidebar-tab-0-0").is_some());
+        let machine_y = cx.debug_bounds("sidebar-machine-0").unwrap().origin.y;
+        assert!(
+            cx.debug_bounds("sidebar-machine-count-0-1").is_some(),
+            "the split counts once under its machine"
+        );
+        assert!(
+            cx.debug_bounds("sidebar-machine-count-0-2").is_none(),
+            "the split's two terminals do not count as two"
+        );
+        let tab_row = cx
+            .debug_bounds("sidebar-tab-0-0")
+            .expect("the split lists as one tab row");
+        assert!(
+            tab_row.origin.y > machine_y,
+            "the tab row lists under its machine, not in the Workspaces rows"
+        );
+        let split0 = cx
+            .debug_bounds(leaked(format!("sidebar-split-{tab_id}-0")))
+            .expect("the first pane has its nested row");
+        let split1 = cx
+            .debug_bounds(leaked(format!("sidebar-split-{tab_id}-1")))
+            .expect("the second pane has its nested row");
+        assert!(
+            tab_row.origin.y < split0.origin.y && split0.origin.y < split1.origin.y,
+            "the panes nest under the tab row in tree order"
+        );
+        assert!(
+            cx.debug_bounds("open-relay-terminal").is_none(),
+            "the split's terminals are not two sibling terminal rows"
+        );
+        cx.simulate_click(split0.center(), gpui_kit::Modifiers::none());
+        redraw_until(&mut cx, |cx| {
+            workspace.read_with(cx, |ws, _| ws.focused_pane() == Some(first))
+        });
+        assert_ne!(first, second);
     }
 
     /// A remote tab's new terminal, as a tab or beside it, opens on its

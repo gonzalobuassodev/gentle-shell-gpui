@@ -3159,7 +3159,7 @@ mod tests {
     use super::super::Invisible;
     use super::super::last_tab::tests::tracked_panes;
     use super::super::render::tests::drawn_workspaces;
-    use super::super::tab_panel::tests::with_workspace;
+    use super::super::tab_panel::tests::{space_with, with_workspace};
     use super::super::{ClosePane, Pane};
     use super::{
         DropZone, PaneId, PaneKind, PaneTree, SavedPane, SavedTab, Space, SplitAxis, Tab, TabState,
@@ -4508,6 +4508,8 @@ mod tests {
             let ws = workspace.read(cx);
             assert!(!asking, "one answer closes it: no second dialog");
             assert!(!ws.panes.values().any(|pane| pane.running));
+        });
+    }
 
     /// Closing the shown tab falls the selection anchor back to the tab
     /// shown after the close, not the one it passed through on removal: a
@@ -4541,7 +4543,8 @@ mod tests {
 
             // A session closing on the shown tab brings up the next open
             // session in the sidebar's order, A.
-            ws.close_tab_in_space(0, 1, super::AfterClose::Session, window, cx);
+            let pane = ws.spaces[0].tabs[1].focused().expect("the tab has a pane");
+            ws.close_closed_session(pane, window, cx);
             assert_eq!(
                 ws.spaces[0]
                     .tabs

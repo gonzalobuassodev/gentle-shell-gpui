@@ -81,6 +81,9 @@ const BAD_CODE: &str = "The pairing code is wrong, expired or already used. Crea
                         code on the other machine and paste its link.";
 const NO_DIR: &str = "This system has no data folder for the machine list.";
 const GONE: &str = "This machine is no longer in the list of machines.";
+/// Why [`open_session`] can't start an agent on a machine without a
+/// connection now.
+pub const NOT_CONNECTED: &str = "That machine isn't connected right now.";
 const OPEN: &str = "This session is already open in a tab.";
 
 /// What a machine's folder holds, from `browse`: its absolute path (`/`
