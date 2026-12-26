@@ -746,9 +746,47 @@ impl Workspace {
             return (Vec::new(), listing.matching(found));
         }
         let machine = saved.fingerprint.as_str();
-        let placed = self.place_in_machine_spaces(machine, &spaces, &listing.sessions, cx);
-        let (open_placed, detached_placed) =
+        let mut placed = self.place_in_machine_spaces(machine, &spaces, &listing.sessions, cx);
+        let (mut open_placed, mut detached_placed) =
             self.place_shells_in_machine_spaces(machine, &spaces, &listing, cx);
+        // A split local tab holding more than one of the machine's panes
+        // lists once, where its first pane lists.
+        let mut tab_placement: HashMap<usize, Placement> = HashMap::new();
+        for (session, placement) in listing.sessions.iter().zip(placed.iter_mut()) {
+            let Some((_, _, tab_id)) = self.split_tab_holding(machine, &session.id, cx) else {
+                continue;
+            };
+            match tab_placement.get(&tab_id) {
+                Some(first) => *placement = *first,
+                None => {
+                    tab_placement.insert(tab_id, *placement);
+                }
+            }
+        }
+        for ((pane, _), placement) in listing.open.iter().zip(open_placed.iter_mut()) {
+            let Some((_, _, tab_id)) = self.split_tab_of_pane(*pane) else {
+                continue;
+            };
+            match tab_placement.get(&tab_id) {
+                Some(first) => *placement = *first,
+                None => {
+                    tab_placement.insert(tab_id, *placement);
+                }
+            }
+        }
+        for (info, placement) in listing.detached.iter().zip(detached_placed.iter_mut()) {
+            let Some((_, _, tab_id)) =
+                self.split_saved_terminal_tab_holding(machine, &info.terminal, cx)
+            else {
+                continue;
+            };
+            match tab_placement.get(&tab_id) {
+                Some(first) => *placement = *first,
+                None => {
+                    tab_placement.insert(tab_id, *placement);
+                }
+            }
+        }
         let mut nested: Vec<MachineList> = std::iter::repeat_with(MachineList::default)
             .take(spaces.len())
             .collect();
@@ -934,6 +972,8 @@ impl Workspace {
         let tone = tone.filter(|_| !open);
         let indicator = super::tone_status(tone, cx.reduce_motion());
         let (machine, root) = (space.machine.clone(), space.root.clone());
+        let count = self.session_row_count(saved, &inside.sessions, cx)
+            + self.terminal_row_count(saved, &inside.sessions, &inside.open, &inside.detached, cx);
         let row = h_flex()
             .id(SharedString::from(format!("machine-workspace-{ix}-{w}")))
             .role(Role::Button)
@@ -1007,11 +1047,12 @@ impl Workspace {
             }))
             .child(
                 div()
+                    .debug_selector(move || format!("machine-workspace-count-{ix}-{w}-{count}"))
                     .flex_none()
                     .font_family(ui::mono())
                     .text_size(ui::code_rems(ui::SIDEBAR_METADATA_SIZE))
                     .text_color(ui::faint())
-                    .child(inside.len().to_string()),
+                    .child(count.to_string()),
             )
             .when(connected, |d| {
                 let new_label = language::text(cx, "workspace.sidebar.new_agent_or_terminal");
@@ -1100,24 +1141,11 @@ impl Workspace {
                 open: open_shells,
                 detached,
             } = inside;
-            for (n, session) in sessions.into_iter().enumerate() {
-                let at = session.at(saved);
-                guide = guide.child(self.remote_session_row(
-                    format!("{ix}-w{w}-{n}"),
-                    at,
-                    session.status,
-                    None,
-                    cx,
-                ));
-            }
-            let mut shells: Vec<AnyElement> = Vec::new();
-            for (pane, title) in open_shells {
-                shells.push(self.open_terminal_row(pane, title, cx).into_any_element());
-            }
-            for info in detached {
-                let row = self.detached_terminal_row(&saved.fingerprint, info, cx);
-                shells.push(row.into_any_element());
-            }
+            let prefix = format!("{ix}-w{w}-");
+            let mut rendered_tabs = std::collections::HashSet::new();
+            guide =
+                guide.children(self.session_rows(saved, sessions, &prefix, &mut rendered_tabs, cx));
+            let shells = self.terminal_rows(saved, open_shells, detached, &mut rendered_tabs, cx);
             for (n, shell) in shells.into_iter().enumerate() {
                 guide = guide.child(
                     div()
@@ -2287,7 +2315,7 @@ mod tests {
         assert_eq!(roots, ["/srv/web"]);
         assert!(saved_pins(&workspace, &mut cx).is_empty());
         assert!(workspace.read_with(&cx, |ws, _| ws.save_task.is_some()));
-        assert!(cx.debug_bounds("sidebar-remote-session-0-0-0").is_some());
+        assert!(cx.debug_bounds("sidebar-remote-session-0-0").is_some());
         sent_nothing(&saved.fingerprint, &received, &mut cx);
     }
 
@@ -2366,19 +2394,16 @@ mod tests {
             "machine-workspace-0-2",
             "sidebar-remote-session-0-w0-0",
             "sidebar-remote-session-0-w1-0",
-            // The machine's own list: the sibling folder's group, then the
-            // unsaid one, loose.
-            "sidebar-remote-session-0-0-0",
-            "sidebar-remote-session-0-loose-0",
+            // The machine's own list: the sibling folder and the unsaid one.
+            "sidebar-remote-session-0-0",
+            "sidebar-remote-session-0-1",
         ] {
             assert!(cx.debug_bounds(row).is_some(), "{row} isn't drawn");
         }
         for row in [
             "machine-workspace-0-3",
             "sidebar-remote-session-0-w0-1",
-            "sidebar-remote-session-0-0-1",
-            "sidebar-remote-session-0-1-0",
-            "sidebar-remote-session-0-loose-1",
+            "sidebar-remote-session-0-2",
             "machine-no-sessions",
         ] {
             assert!(cx.debug_bounds(row).is_none(), "{row} is drawn");
@@ -2437,10 +2462,10 @@ mod tests {
         });
         draw(&mut cx);
         for row in [
-            "sidebar-remote-session-0-0-0",
-            "sidebar-remote-session-0-1-0",
-            "sidebar-remote-session-0-2-0",
-            "sidebar-remote-session-0-loose-0",
+            "sidebar-remote-session-0-0",
+            "sidebar-remote-session-0-1",
+            "sidebar-remote-session-0-2",
+            "sidebar-remote-session-0-3",
         ] {
             assert!(cx.debug_bounds(row).is_some(), "{row} isn't drawn");
         }
@@ -2520,8 +2545,8 @@ mod tests {
         assert_eq!(machines, ["not-loaded".to_string()]);
     }
 
-    /// Every session lists once: in its workspace, else in its folder's
-    /// group, else loose, in that order.
+    /// Every session lists once: in its machine workspace, else flat under
+    /// the machine in its server's order.
     #[gpui_kit::test]
     fn every_session_lists_once_and_in_order(cx: &mut TestAppContext) {
         let sessions = vec![
@@ -2541,14 +2566,23 @@ mod tests {
             })
         });
         draw(&mut cx);
+        let mut candidates = Vec::new();
+        for w in 0..3 {
+            for i in 0..8 {
+                candidates.push(Box::leak(
+                    format!("sidebar-remote-session-0-w{w}-{i}").into_boxed_str(),
+                ) as &'static str);
+            }
+        }
+        for i in 0..8 {
+            candidates.push(
+                Box::leak(format!("sidebar-remote-session-0-{i}").into_boxed_str()) as &'static str,
+            );
+        }
         let mut drawn = Vec::new();
-        for a in ["w0", "w1", "w2", "0", "1", "2", "3", "loose"] {
-            for b in 0..8 {
-                let row: &'static str =
-                    Box::leak(format!("sidebar-remote-session-0-{a}-{b}").into_boxed_str());
-                if let Some(at) = cx.debug_bounds(row) {
-                    drawn.push((f32::from(at.origin.y) as i32, row));
-                }
+        for row in candidates {
+            if let Some(at) = cx.debug_bounds(row) {
+                drawn.push((f32::from(at.origin.y) as i32, row));
             }
         }
         let order: Vec<_> = drawn.iter().map(|(_, r)| *r).collect();
@@ -2560,11 +2594,11 @@ mod tests {
             [
                 "sidebar-remote-session-0-w0-0",
                 "sidebar-remote-session-0-w1-0",
-                "sidebar-remote-session-0-0-0",
-                "sidebar-remote-session-0-0-1",
-                "sidebar-remote-session-0-1-0",
-                "sidebar-remote-session-0-loose-0",
-                "sidebar-remote-session-0-loose-1",
+                "sidebar-remote-session-0-0",
+                "sidebar-remote-session-0-1",
+                "sidebar-remote-session-0-2",
+                "sidebar-remote-session-0-3",
+                "sidebar-remote-session-0-4",
             ]
         );
     }
@@ -2691,7 +2725,7 @@ mod tests {
         ] {
             assert!(cx.debug_bounds(row).is_some(), "{row} isn't drawn");
         }
-        assert!(cx.debug_bounds("sidebar-remote-session-0-0-0").is_none());
+        assert!(cx.debug_bounds("sidebar-remote-session-0-0").is_none());
         // The last shell drawn is the workspace's: no other one follows it.
         assert!(drawn_inside(
             &mut cx,
@@ -2940,10 +2974,10 @@ mod tests {
         assert_eq!(name(&mut cx), "docs");
     }
 
-    /// A machine with no workspace of its own lists its sessions by the
-    /// folder each runs in, in its server's order, then the unsaid one.
+    /// A machine with no workspace of its own lists its sessions flat, in
+    /// its server's order, as before.
     #[gpui_kit::test]
-    fn a_machine_without_workspaces_lists_its_sessions_by_folder(cx: &mut TestAppContext) {
+    fn a_machine_without_workspaces_lists_its_sessions_flat(cx: &mut TestAppContext) {
         let sessions = vec![
             listed("one", Some("/srv/app")),
             listed("two", Some("/srv/other")),
@@ -2952,18 +2986,15 @@ mod tests {
         let (_workspace, mut cx, _saved, _scratch, _received) = served(cx, "flat", sessions);
         draw(&mut cx);
         let rows: Vec<_> = [
-            "sidebar-remote-session-0-0-0",
-            "sidebar-remote-session-0-1-0",
-            "sidebar-remote-session-0-loose-0",
+            "sidebar-remote-session-0-0",
+            "sidebar-remote-session-0-1",
+            "sidebar-remote-session-0-2",
         ]
         .into_iter()
         .map(|row| cx.debug_bounds(row).expect(row).origin.y)
         .collect();
         assert!(rows.windows(2).all(|pair| pair[0] < pair[1]));
-        assert!(
-            cx.debug_bounds("sidebar-remote-session-0-loose-1")
-                .is_none()
-        );
+        assert!(cx.debug_bounds("sidebar-remote-session-0-3").is_none());
         assert!(cx.debug_bounds("machine-workspace-0-0").is_none());
     }
 
@@ -3151,6 +3182,109 @@ mod tests {
         ));
     }
 
+    /// A split tab holding two remote terminals of one machine lists in
+    /// that machine's sidebar as one tab row with its two panes nested in
+    /// tree order, counts once in its machine workspace, and a pane row
+    /// reveals its pane.
+    #[gpui_kit::test]
+    fn a_split_remote_terminal_tab_lists_as_one_tab_with_its_panes_nested(cx: &mut TestAppContext) {
+        use crate::shared::pane::SplitAxis;
+        use remote::TestTerminalConnections;
+
+        fn leaked(text: String) -> &'static str {
+            Box::leak(text.into_boxed_str())
+        }
+
+        cx.executor().allow_parking();
+        let (workspace, mut cx, saved, _scratch, _received) =
+            served_with(cx, "split-terminals", Vec::new(), true);
+        let mut hello = pi_rpc::remote::plain::hello();
+        hello["terminalSessions"] = true.into();
+        cx.update(|_, cx| {
+            remote::set_terminal_list(&saved.fingerprint, shells(&[("shell", "/srv/app")]), cx);
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/srv/app", cx)
+            });
+        });
+        let _shell = show_shell(&workspace, &saved, "shell", &mut cx);
+        let (desktop, relay) = relay_pair();
+        let (lister, _unanswered) = relay_pair();
+        cx.update(|_, cx| {
+            let mut queue = TestTerminalConnections::default();
+            queue.0.push_back((desktop, hello.clone()));
+            queue.0.push_back((lister, hello));
+            cx.set_global(queue);
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.split(SplitAxis::Horizontal, None, false, window, cx)
+            })
+        });
+        let open = next_record(&mut cx, &relay);
+        assert_eq!(open["type"], "terminal_open");
+        assert_eq!(open["cwd"], "/srv/app");
+        relay
+            .send(&serde_json::json!({
+                "type": "terminal_opened",
+                "id": open["id"],
+                "terminal": "split"
+            }))
+            .unwrap();
+        redraw_until(&mut cx, |cx| {
+            workspace.read_with(cx, |ws, cx| {
+                ws.relay_terminal_pane(&saved.fingerprint, "split", cx)
+                    .is_some()
+            })
+        });
+        draw(&mut cx);
+        let (tab_id, first, second) = workspace.read_with(&cx, |ws, _| {
+            let tab = ws.tab().unwrap();
+            let leaves = tab.leaves();
+            assert_eq!(leaves.len(), 2, "the split holds both terminals in one tab");
+            (tab.id, leaves[0], leaves[1])
+        });
+        let machine_y = cx.debug_bounds("sidebar-machine-0").unwrap().origin.y;
+        assert!(
+            cx.debug_bounds("machine-workspace-count-0-0-1").is_some(),
+            "the split counts once in its machine workspace"
+        );
+        assert!(
+            cx.debug_bounds("machine-workspace-count-0-0-2").is_none(),
+            "the split's two terminals do not count as two"
+        );
+        let tab_row = cx
+            .debug_bounds("sidebar-tab-0-0")
+            .expect("the split lists as one tab row");
+        assert!(
+            tab_row.origin.y > machine_y,
+            "the tab row lists under its machine, not in the Workspaces rows"
+        );
+        assert!(
+            cx.debug_bounds(leaked(format!("sidebar-tab-panes-{tab_id}-2")))
+                .is_some(),
+            "the tab row carries its pane count badge"
+        );
+        let split0 = cx
+            .debug_bounds(leaked(format!("sidebar-split-{tab_id}-0")))
+            .expect("the first pane has its nested row");
+        let split1 = cx
+            .debug_bounds(leaked(format!("sidebar-split-{tab_id}-1")))
+            .expect("the second pane has its nested row");
+        assert!(
+            tab_row.origin.y < split0.origin.y && split0.origin.y < split1.origin.y,
+            "the panes nest under the tab row in tree order"
+        );
+        assert!(
+            cx.debug_bounds("open-relay-terminal").is_none(),
+            "the split's terminals are not two sibling terminal rows"
+        );
+        cx.simulate_click(split0.center(), gpui_kit::Modifiers::none());
+        redraw_until(&mut cx, |cx| {
+            workspace.read_with(cx, |ws, _| ws.focused_pane() == Some(first))
+        });
+        assert_ne!(first, second);
+    }
+
     /// Drag the row `from` and drop it on the row `onto`, as a person does.
     fn drag(cx: &mut VisualTestContext, from: &'static str, onto: &'static str) {
         use gpui_kit::{Modifiers, MouseButton, point, px};
@@ -3301,34 +3435,33 @@ mod tests {
         assert!(cx.debug_bounds("sidebar-remote-session-0-w0-1").is_none());
         drag(
             &mut cx,
-            "sidebar-remote-session-0-0-0",
+            "sidebar-remote-session-0-0",
             "machine-workspace-0-0",
         );
         // Both under it now: the dragged one, in its server's order.
         assert!(cx.debug_bounds("sidebar-remote-session-0-w0-1").is_some());
-        assert!(cx.debug_bounds("sidebar-remote-session-0-0-0").is_none());
+        assert!(cx.debug_bounds("sidebar-remote-session-0-0").is_none());
         let root = Some("/srv/app".to_string());
         assert_eq!(
             saved_pins(&workspace, &mut cx),
             [(Session("away".into()), root)]
         );
 
-        // The one inside by its folder, dragged onto the machine: in its own
-        // list, by folder.
+        // The one inside by its folder, dragged onto the machine: flat again.
         drag(
             &mut cx,
             "sidebar-remote-session-0-w0-1",
             "sidebar-machine-0",
         );
-        assert!(cx.debug_bounds("sidebar-remote-session-0-0-0").is_some());
+        assert!(cx.debug_bounds("sidebar-remote-session-0-0").is_some());
         assert!(cx.debug_bounds("sidebar-remote-session-0-w0-1").is_none());
-        // The other, back onto the machine too: a group each.
+        // The other, back onto the machine too: both flat.
         drag(
             &mut cx,
             "sidebar-remote-session-0-w0-0",
             "sidebar-machine-0",
         );
-        assert!(cx.debug_bounds("sidebar-remote-session-0-1-0").is_some());
+        assert!(cx.debug_bounds("sidebar-remote-session-0-1").is_some());
         assert!(cx.debug_bounds("sidebar-remote-session-0-w0-0").is_none());
         assert_eq!(
             saved_pins(&workspace, &mut cx),
@@ -3358,7 +3491,7 @@ mod tests {
         let _shell = show_shell(&workspace, &saved, "shell", &mut cx);
         draw(&mut cx);
         let rows: Vec<_> = [
-            "sidebar-remote-session-0-0-0",
+            "sidebar-remote-session-0-0",
             "open-relay-terminal",
             "detached-relay-terminal",
         ]
@@ -3454,8 +3587,8 @@ mod tests {
         ));
     }
 
-    /// The rows over a machine's sessions, a workspace's and a folder's, say
-    /// where their folder is and, only while folded, their most urgent state.
+    /// A machine workspace's row says where its folder is and, only while
+    /// folded, its most urgent state.
     #[gpui_kit::test]
     fn a_folded_row_describes_its_folder_and_state(cx: &mut TestAppContext) {
         use pi_rpc::remote::relay::Activity;
@@ -3473,45 +3606,29 @@ mod tests {
         });
         cx.simulate_accessibility_activation();
         draw(&mut cx);
-        let folder = format!("sidebar-remote-folder-{}\u{1}/two/app", saved.fingerprint);
-        let described = |cx: &mut VisualTestContext| -> Vec<String> {
+        let described = |cx: &mut VisualTestContext| -> String {
             draw(cx);
             let tree: serde_json::Value = cx
                 .update(|window, _| window.debug_a11y_tree_json())
                 .and_then(|json| serde_json::from_str(&json).ok())
                 .expect("an accessibility tree");
-            ["machine-workspace-0-0", &folder]
-                .iter()
-                .map(|id| {
-                    let element = format!("Name({id:?})");
-                    let node = tree["nodes"]
-                        .as_object()
-                        .and_then(|nodes| {
-                            nodes.values().find(|node| node["element_id"] == *element)
-                        })
-                        .unwrap_or_else(|| panic!("no node for {element}"));
-                    node["aria"]["description"]
-                        .as_str()
-                        .unwrap_or_else(|| panic!("no description in {node}"))
-                        .to_owned()
-                })
-                .collect()
+            let element = format!("Name({:?})", "machine-workspace-0-0");
+            let node = tree["nodes"]
+                .as_object()
+                .and_then(|nodes| nodes.values().find(|node| node["element_id"] == element))
+                .unwrap_or_else(|| panic!("no node for {element}"));
+            node["aria"]["description"]
+                .as_str()
+                .unwrap_or_else(|| panic!("no description in {node}"))
+                .to_owned()
         };
-        assert_eq!(described(&mut cx), ["/one/app", "/two/app"]);
+        assert_eq!(described(&mut cx), "/one/app");
         cx.update(|_, cx| {
             workspace.update(cx, |ws, cx| {
                 ws.toggle_machine_space(&saved.fingerprint, "/one/app", cx);
-                ws.remote_closed
-                    .insert(format!("{}\u{1}/two/app", saved.fingerprint));
             })
         });
-        assert_eq!(
-            described(&mut cx),
-            [
-                "/one/app · An agent here needs you",
-                "/two/app · An agent here needs you"
-            ]
-        );
+        assert_eq!(described(&mut cx), "/one/app · An agent here needs you");
     }
 
     /// A search shows every row open: a click on one then changes nothing,
@@ -3538,28 +3655,25 @@ mod tests {
             draw(cx);
         };
         search("found", &mut cx);
-        // A folder's row is the one right above its first session.
-        let click_both = |cx: &mut VisualTestContext| {
-            let session = cx.debug_bounds("sidebar-remote-session-0-0-0").unwrap();
-            let folder = gpui_kit::point(session.center().x, session.top() - gpui_kit::px(10.));
+        let click_space = |cx: &mut VisualTestContext| {
             let space = cx.debug_bounds("machine-workspace-0-0").unwrap().center();
-            cx.simulate_click(folder, gpui_kit::Modifiers::none());
             cx.simulate_click(space, gpui_kit::Modifiers::none());
             draw(cx);
         };
         let shown = |cx: &mut VisualTestContext| {
             [
                 "sidebar-remote-session-0-w0-0",
-                "sidebar-remote-session-0-0-0",
+                "sidebar-remote-session-0-0",
             ]
             .map(|row| cx.debug_bounds(row).is_some())
         };
-        click_both(&mut cx);
+        click_space(&mut cx);
         search("", &mut cx);
         assert_eq!(shown(&mut cx), [true, true]);
-        // The same clicks fold them once the search is over.
-        click_both(&mut cx);
-        assert_eq!(shown(&mut cx), [false, false]);
+        // The same click folds it once the search is over; the flat session
+        // stays.
+        click_space(&mut cx);
+        assert_eq!(shown(&mut cx), [false, true]);
     }
 
     fn click(selector: &'static str, cx: &mut VisualTestContext) {
@@ -3580,7 +3694,7 @@ mod tests {
         }];
         let (workspace, mut cx, saved, _scratch, _received) = served(cx, "fold-machine", sessions);
         let chevron = "sidebar-machine-chevron-0";
-        let row = "sidebar-remote-session-0-0-0";
+        let row = "sidebar-remote-session-0-0";
         let status = "sidebar-machine-status-0";
         draw(&mut cx);
         assert!(cx.debug_bounds(row).is_some());
@@ -3642,11 +3756,8 @@ mod tests {
         });
         draw(&mut cx);
         let shown = |cx: &mut VisualTestContext| {
-            [
-                "sidebar-remote-session-0-0-0",
-                "sidebar-remote-session-1-0-0",
-            ]
-            .map(|row| cx.debug_bounds(row).is_some())
+            ["sidebar-remote-session-0-0", "sidebar-remote-session-1-0"]
+                .map(|row| cx.debug_bounds(row).is_some())
         };
         assert_eq!(shown(&mut cx), [true, true]);
         click("sidebar-machine-chevron-0", &mut cx);

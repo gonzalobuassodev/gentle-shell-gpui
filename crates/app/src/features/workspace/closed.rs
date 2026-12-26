@@ -440,6 +440,7 @@ mod tests {
                 session: None,
                 title: None,
                 served: None,
+                remote: None,
             }),
             pinned: false,
             focused: 0,
@@ -509,6 +510,8 @@ mod tests {
                     sidebar_memory: None,
                     sidebar_agents_active: false,
                     sidebar_agents: None,
+                    sidebar_github_active: false,
+                    sidebar_github: None,
                     sidebar_history_active: false,
                     sidebar_history: None,
                     history_choices: Vec::new(),
@@ -531,6 +534,7 @@ mod tests {
                     open_menu: None,
                     workspace_rename: None,
                     tab_selection: None,
+                    pending_close: None,
                     tab_search: cx.new(|cx| InputState::new(window, cx)),
                     save_task: Some(Task::ready(())),
                     _title_poll: Task::ready(()),
@@ -554,7 +558,6 @@ mod tests {
                     leader: None,
                     selected_machine: None,
                     tab_remote_roots: HashMap::new(),
-                    remote_closed: Default::default(),
                     which_key: None,
                     tab_list: crate::features::workspace::sidebars::TabList::new(cx),
                     closed: vec![closed],
@@ -682,6 +685,7 @@ mod tests {
                 session: None,
                 served: None,
                 title: None,
+                remote: None,
             };
             ws.closed.push(Closed {
                 space: 0,
@@ -807,6 +811,7 @@ mod tests {
             served: None,
             session: None,
             title: None,
+            remote: None,
         }
     }
 

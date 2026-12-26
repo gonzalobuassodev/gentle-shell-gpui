@@ -2,6 +2,47 @@
 
 use super::*;
 use crate::shared::language;
+use gentle_core::pane_split::{SplitKind, SplitPlan};
+
+/// What a tab close must settle first: edits not saved and agents at work.
+pub(super) struct CloseChecks {
+    pub(super) unsaved: Vec<SharedString>,
+    pub(super) busy: Vec<SharedString>,
+}
+
+/// A saved remote relay terminal leaf waiting for its attach reply.
+struct PendingRemoteTerminal {
+    /// Its position among `SavedTab::layout`'s leaves.
+    leaf: usize,
+    machine: String,
+    id: String,
+    /// The machine's name, as its current listing gave it.
+    name: String,
+}
+
+/// What the saved tab's remote leaves need before the tab can build.
+enum RemoteRestore {
+    /// A machine has not reported its session or terminal listing yet.
+    Waiting,
+    /// Every listing has arrived; these terminals still attach first.
+    Ready(Vec<PendingRemoteTerminal>),
+}
+
+/// Why a tab is closing, for where the shown workspace lands once it goes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AfterClose {
+    /// Any other close (⌘W, a menu, a pane's own ×): the tab shown before
+    /// it comes back, else its neighbour, and a last tab asks what the
+    /// setting says.
+    Person,
+    /// The × on a sidebar row: the next open session in the sidebar's
+    /// order, else the one just above it.
+    Sidebar,
+    /// The session the tab showed closed on purpose: as [`Self::Sidebar`],
+    /// with nothing to reopen and no question about the workspace — its
+    /// empty state is what is left.
+    Session,
+}
 
 impl Workspace {
     /// Puts a freshly built file, diff or history pane in the current tab: it
@@ -146,6 +187,59 @@ impl Workspace {
                 .terminal_view()
                 .and_then(|view| view.read(cx).shell_cwd())
                 .unwrap_or_else(|| pane.cwd.clone()),
+        }
+    }
+
+    /// Where another machine's terminal runs when `pane` shows one: the
+    /// machine's key and the folder that machine lists for that shell, else
+    /// none.
+    fn relay_terminal_site(
+        &self,
+        pane: &Pane,
+        cx: &App,
+    ) -> Option<gentle_core::pane_split::RemoteSite> {
+        use crate::features::remote;
+        use gentle_core::pane_split::RemoteSite;
+        let view = pane.terminal_view()?;
+        let view = view.read(cx);
+        let machine = view.relay_machine()?;
+        let folder = remote::terminal_machine(machine, &view.title(), cx)
+            .ok()
+            .and_then(|listed| {
+                listed
+                    .terminals
+                    .iter()
+                    .flatten()
+                    .find(|info| view.follows_terminal(machine, &info.terminal))
+                    .map(|info| info.cwd.clone())
+            });
+        Some(RemoteSite {
+            machine: machine.to_owned(),
+            folder,
+        })
+    }
+
+    /// What `pane` is, as far as what a split beside it opens goes
+    /// ([`gentle_core::pane_split::plan`]).
+    fn split_facts(&self, pane: &Pane, cx: &App) -> gentle_core::pane_split::SplitFacts {
+        use crate::features::remote;
+        use gentle_core::pane_split::{RemoteSite, SplitFacts};
+        let remote_terminal = self.relay_terminal_site(pane, cx);
+        SplitFacts {
+            kind: split_kind(pane.item.kind),
+            cwd: self.pane_cwd(pane, cx),
+            file: pane.path.clone(),
+            remote_file: pane.machine_folder(cx).is_some() && remote_terminal.is_none(),
+            remote_terminal,
+            remote_session: pane.session.as_ref().and_then(|session| {
+                let session = session.read(cx);
+                let at = session.remote_session()?;
+                Some(RemoteSite {
+                    machine: at.machine.clone(),
+                    folder: remote::session_cwd(at, cx)
+                        .map(|cwd| cwd.to_string_lossy().into_owned()),
+                })
+            }),
         }
     }
 
@@ -335,6 +429,7 @@ impl Workspace {
             }
             // A double Ctrl+C on the idle agent closes its pane as ⌘W does.
             SessionEvent::CloseRequested => self.close_pane(id, window, cx),
+            SessionEvent::Closed => self.close_closed_session(id, window, cx),
             SessionEvent::Reveal => self.reveal_pane(id, window, cx),
             SessionEvent::NewInWorkspace => {
                 let root = self
@@ -629,24 +724,19 @@ impl Workspace {
         })
     }
 
-    pub(super) fn show_relay_terminal(
+    /// The relay terminal pane for `connection` in `machine`, replacing a
+    /// detached pane `replace` of the same terminal when it can reattach.
+    /// It is not placed in a tab; the caller decides where it goes.
+    fn install_relay_terminal(
         &mut self,
         machine: String,
         title: SharedString,
         connection: crate::features::remote::RelayTerminal,
-        beside: Option<PaneId>,
+        replace: Option<PaneId>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> PaneId {
         use crate::features::terminal::{TerminalEvent, TerminalView};
-        let existing = self.relay_terminal_pane(&machine, connection.id(), cx);
-        if let Some((id, terminal)) = existing
-            && !terminal.can_reattach()
-        {
-            self.reveal_pane(id, window, cx);
-            return;
-        }
-        let replace = existing.map(|(id, _)| id);
         // Attach replays recent output, so start with an empty emulator.
         let terminal =
             cx.new(|cx| TerminalView::new_remote(machine, title, connection, window, cx));
@@ -683,7 +773,14 @@ impl Workspace {
                                     .map(|index| (space, index))
                             })
                         {
-                            this.close_panes_now_in_tab(space, index, &[id], window, cx);
+                            this.close_panes_now_in_tab(
+                                space,
+                                index,
+                                &[id],
+                                AfterClose::Person,
+                                window,
+                                cx,
+                            );
                         }
                     }
                     TerminalEvent::TitleChanged => {
@@ -706,25 +803,121 @@ impl Workspace {
             .unwrap()
             ._subscriptions
             .push(subscription);
+        id
+    }
+
+    /// The pane for a relay terminal attached to restore a saved tab: the
+    /// live pane following it, the detached pane taking the new connection,
+    /// else a new pane built in place (not placed in a tab yet).
+    fn attach_relay_terminal_pane(
+        &mut self,
+        machine: String,
+        title: SharedString,
+        connection: crate::features::remote::RelayTerminal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> PaneId {
+        if let Some((id, terminal)) = self.relay_terminal_pane(&machine, connection.id(), cx) {
+            if !terminal.can_reattach() {
+                return id;
+            }
+            return self.install_relay_terminal(machine, title, connection, Some(id), window, cx);
+        }
+        self.install_relay_terminal(machine, title, connection, None, window, cx)
+    }
+
+    pub(super) fn show_relay_terminal(
+        &mut self,
+        machine: String,
+        title: SharedString,
+        connection: crate::features::remote::RelayTerminal,
+        beside: Option<PaneId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_relay_terminal_in(
+            machine,
+            title,
+            connection,
+            RelayTerminalPlace::Beside(beside),
+            window,
+            cx,
+        );
+    }
+
+    /// [`Self::show_relay_terminal`] with the pane `place`d beside the pane
+    /// of the split that opened it, on the side asked for, instead of along
+    /// the side tiling picks.
+    fn show_relay_terminal_placed(
+        &mut self,
+        machine: String,
+        title: SharedString,
+        connection: crate::features::remote::RelayTerminal,
+        place: SplitPlace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_relay_terminal_in(
+            machine,
+            title,
+            connection,
+            RelayTerminalPlace::Split(place),
+            window,
+            cx,
+        );
+    }
+
+    fn show_relay_terminal_in(
+        &mut self,
+        machine: String,
+        title: SharedString,
+        connection: crate::features::remote::RelayTerminal,
+        placement: RelayTerminalPlace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let existing = self.relay_terminal_pane(&machine, connection.id(), cx);
+        if let Some((id, terminal)) = existing
+            && !terminal.can_reattach()
+        {
+            self.reveal_pane(id, window, cx);
+            return;
+        }
+        let replace = existing.map(|(id, _)| id);
+        let id = self.install_relay_terminal(machine, title, connection, replace, window, cx);
         if replace.is_some() {
             self.reveal_pane(id, window, cx);
             return;
         }
-        // Beside a pane of the shown tab, along the side `tile` picks.
-        let beside = beside.filter(|pane| self.tab().is_some_and(|tab| tab.state.contains(pane)));
-        let axis = beside.and_then(|pane| {
-            match self
-                .pane_sizes(window)
-                .into_iter()
-                .find(|(id, ..)| *id == pane)
-            {
-                Some((_, w, h)) => tile_axis(w, h),
-                None => Some(SplitAxis::Horizontal),
+        match placement {
+            // A split places it on the side it asked for, else in a tab of
+            // its own when that pane is gone or has no room.
+            RelayTerminalPlace::Split(place) => {
+                if self.has_split_room(place.pane, place.axis, window) {
+                    self.split_built_pane(place.pane, id, place.axis, place.before, window, cx);
+                } else {
+                    self.push_pane_tab(id, window, cx);
+                }
             }
-        });
-        match beside.zip(axis) {
-            Some((pane, axis)) => self.split_built_pane(pane, id, axis, false, window, cx),
-            None => self.push_pane_tab(id, window, cx),
+            // Beside a pane of the shown tab, along the side `tile` picks.
+            RelayTerminalPlace::Beside(beside) => {
+                let beside =
+                    beside.filter(|pane| self.tab().is_some_and(|tab| tab.state.contains(pane)));
+                let axis = beside.and_then(|pane| {
+                    match self
+                        .pane_sizes(window)
+                        .into_iter()
+                        .find(|(id, ..)| *id == pane)
+                    {
+                        Some((_, w, h)) => tile_axis(w, h),
+                        None => Some(SplitAxis::Horizontal),
+                    }
+                });
+                match beside.zip(axis) {
+                    Some((pane, axis)) => self.split_built_pane(pane, id, axis, false, window, cx),
+                    None => self.push_pane_tab(id, window, cx),
+                }
+            }
         }
     }
 
@@ -768,6 +961,55 @@ impl Workspace {
         }
     }
 
+    /// [`Self::open_terminal_there`] with the new pane `place`d beside the
+    /// pane that was split (as [`Self::open_remote_agent_beside`] does),
+    /// else in a tab of its own when that pane is gone or has no room; or a
+    /// notification of why it can't open there (`start`'s `Err`).
+    fn open_terminal_at(
+        &mut self,
+        machine: &str,
+        start: Result<String, String>,
+        place: SplitPlace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::features::remote::{self, StartTerminal};
+        let cwd = match start {
+            Ok(cwd) => cwd,
+            Err(why) => {
+                window.push_notification(Notification::info(why), cx);
+                return;
+            }
+        };
+        let unavailable = language::text(cx, "workspace.machines.terminal_unavailable");
+        let Some(target) = remote::terminal_target(machine, cx) else {
+            window.push_notification(Notification::warning(unavailable), cx);
+            return;
+        };
+        let machine = target.0.fingerprint.clone();
+        let title: SharedString = format!(
+            "{} · {}",
+            target.0.name,
+            language::text(cx, "workspace.pane_kind.terminal")
+        )
+        .into();
+        let (rows, cols) = crate::features::terminal::INITIAL_GRID;
+        let start = StartTerminal::Open { cwd, rows, cols };
+        cx.spawn_in(window, async move |this, cx| {
+            let result = remote::start_terminal(target, start, unavailable, cx).await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(connection) => {
+                    remote::refresh_terminals(&machine, cx);
+                    this.show_relay_terminal_placed(machine, title, connection, place, window, cx);
+                }
+                Err(why) => {
+                    window.push_notification(Notification::warning(format!("{why:#}")), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     /// The machine (its key) the shown tab's new terminal opens on when it
     /// is another machine's, with where it opens there (`Ok`): that
     /// session's or terminal's folder as the machine lists it, else the
@@ -806,15 +1048,10 @@ impl Workspace {
             let Some(at) = session.read(cx).remote_session() else {
                 return Some(None);
             };
-            let start =
-                remote::terminal_machine(&at.machine, &at.machine_name, cx).map(|machine| {
-                    machine
-                        .sessions
-                        .iter()
-                        .find(|session| session.id == at.session)
-                        .and_then(|session| session.cwd.clone())
-                        .unwrap_or_else(home)
-                });
+            let start = remote::terminal_machine(&at.machine, &at.machine_name, cx).map(|_| {
+                remote::session_cwd(at, cx)
+                    .map_or_else(home, |cwd| cwd.to_string_lossy().into_owned())
+            });
             return Some(Some((at.machine.clone(), start)));
         }
         let relay = pane.terminal_view();
@@ -857,6 +1094,57 @@ impl Workspace {
         }
     }
 
+    /// A saved remote leaf (`saved.remote`): the existing pane following
+    /// that machine's session or terminal, else a pane attached by the saved
+    /// id when the machine's current listing has it. Missing and not-yet-
+    /// listed ids return `None` here; [`Self::pending_remote_terminals`]
+    /// keeps a tab unbuilt while a listing hasn't arrived and
+    /// [`Self::retry_waiting_restores`] retries it once it does.
+    fn restore_remote_pane(
+        &mut self,
+        saved: &SavedPane,
+        remote: &SavedRemotePane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PaneId> {
+        use crate::features::remote::RemoteListing;
+        match (&saved.kind, &remote.target) {
+            (PaneKind::Agent, MachineItem::Session(session)) => {
+                if let Some(pane) = self.remote_session_pane(&remote.machine, session, cx) {
+                    return Some(pane);
+                }
+                let RemoteListing::Found(at) =
+                    crate::features::remote::session_listing(&remote.machine, session, cx)
+                else {
+                    return None;
+                };
+                let cwd = saved.cwd.clone();
+                let session_view =
+                    cx.new(|cx| SessionView::new_remote(cwd.clone(), at, window, cx));
+                if let Some(title) = saved.title.clone() {
+                    session_view.update(cx, |session, cx| {
+                        session.set_restored_title(Some(title), cx)
+                    });
+                }
+                Some(self.agent_pane(session_view, cwd, None, window, cx))
+            }
+            (PaneKind::Terminal, MachineItem::Terminal(terminal)) => {
+                if let Some((pane, view)) = self.relay_terminal_pane(&remote.machine, terminal, cx)
+                    && !view.can_reattach()
+                {
+                    return Some(pane);
+                }
+                match crate::features::remote::terminal_listing(&remote.machine, terminal, cx) {
+                    RemoteListing::Found(_) => self
+                        .relay_terminal_pane(&remote.machine, terminal, cx)
+                        .map(|(pane, _)| pane),
+                    RemoteListing::Waiting | RemoteListing::Missing => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// Pane `saved` of workspace `space`, in the folder it was saved in.
     /// When that folder is gone, an agent keeps it and says so (see
     /// `BackendStatus::FolderMissing`): its conversation never resumes
@@ -870,6 +1158,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<PaneId> {
+        if let Some(remote) = saved.remote.as_deref() {
+            return self.restore_remote_pane(saved, remote, window, cx);
+        }
         let root = self.spaces[space].root.clone();
         let opened_in = |cx: &mut Context<Self>, window: &mut Window| {
             if saved.cwd.is_dir() {
@@ -990,35 +1281,208 @@ impl Workspace {
         self.push_pane_tab(pane, window, cx);
     }
 
-    /// Build tab `tab_index` of workspace `space_index` if it is still an
-    /// unbuilt placeholder.
-    pub(super) fn ensure_tab_built(
+    /// Classify the saved remote leaves of `saved` before building: a leaf
+    /// whose machine hasn't reported its listing yet makes the tab wait, and
+    /// listed relay terminals wait for their attach. Missing ids are left to
+    /// [`Self::restore_remote_pane`] to drop only that leaf.
+    fn pending_remote_terminals(&self, saved: &SavedTab, cx: &App) -> RemoteRestore {
+        use crate::features::remote::RemoteListing;
+        let mut pending = Vec::new();
+        for (leaf, pane) in saved.layout.leaves().into_iter().enumerate() {
+            let Some(remote) = pane.remote.as_deref() else {
+                continue;
+            };
+            match (&pane.kind, &remote.target) {
+                (PaneKind::Agent, MachineItem::Session(session)) => {
+                    if self
+                        .remote_session_pane(&remote.machine, session, cx)
+                        .is_some()
+                    {
+                        continue;
+                    }
+                    if matches!(
+                        crate::features::remote::session_listing(&remote.machine, session, cx),
+                        RemoteListing::Waiting
+                    ) {
+                        return RemoteRestore::Waiting;
+                    }
+                }
+                (PaneKind::Terminal, MachineItem::Terminal(id)) => {
+                    if let Some((_, terminal)) = self.relay_terminal_pane(&remote.machine, id, cx)
+                        && !terminal.can_reattach()
+                    {
+                        continue;
+                    }
+                    match crate::features::remote::terminal_listing(&remote.machine, id, cx) {
+                        RemoteListing::Waiting => return RemoteRestore::Waiting,
+                        RemoteListing::Missing => {}
+                        RemoteListing::Found(name) => pending.push(PendingRemoteTerminal {
+                            leaf,
+                            machine: remote.machine.clone(),
+                            id: id.clone(),
+                            name,
+                        }),
+                    }
+                }
+                _ => {}
+            }
+        }
+        RemoteRestore::Ready(pending)
+    }
+
+    /// Attach the waiting remote terminals of saved tab `tab_id` in
+    /// `space_id` by id, then finish building that tab when they answer.
+    fn spawn_remote_terminal_restore(
         &mut self,
-        space_index: usize,
+        space_id: u64,
+        tab_id: usize,
+        saved: SavedTab,
+        pending: Vec<PendingRemoteTerminal>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::features::remote::{self, StartTerminal};
+
+        let unavailable = language::text(cx, "workspace.machines.terminal_unavailable");
+        let label = language::text(cx, "workspace.pane_kind.terminal");
+        cx.spawn_in(window, async move |this, cx| {
+            let mut attached = Vec::new();
+            for pending in pending {
+                let target = match cx.update(|_, cx| remote::terminal_target(&pending.machine, cx))
+                {
+                    Ok(Some(target)) => target,
+                    _ => continue,
+                };
+                let start = StartTerminal::Attach(pending.id.clone());
+                let result = remote::start_terminal(target, start, unavailable.clone(), cx).await;
+                match result {
+                    Ok(connection) => {
+                        let title = format!("{} · {label}", pending.name);
+                        attached.push((pending.leaf, pending.machine, connection, title));
+                    }
+                    Err(why) => {
+                        let _ = this.update_in(cx, |_, window, cx| {
+                            window.push_notification(Notification::warning(format!("{why:#}")), cx);
+                        });
+                    }
+                }
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.finish_restored_remote_tab(space_id, tab_id, &saved, attached, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// The saved remote terminals attached: build their panes and finish the
+    /// saved tab with them in their saved places.
+    fn finish_restored_remote_tab(
+        &mut self,
+        space_id: u64,
+        tab_id: usize,
+        saved: &SavedTab,
+        attached: Vec<(
+            usize,
+            String,
+            crate::features::remote::RelayTerminal,
+            String,
+        )>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(space_index) = self.spaces.iter().position(|space| space.id == space_id) else {
+            return;
+        };
+        self.spaces[space_index].pending_restores.remove(&tab_id);
+        self.spaces[space_index].waiting_restores.remove(&tab_id);
+        let Some(tab_index) = self.spaces[space_index]
+            .tabs
+            .iter()
+            .position(|tab| tab.id == tab_id)
+        else {
+            return;
+        };
+        if self.spaces[space_index].tabs[tab_index]
+            .state
+            .unbuilt()
+            .is_none()
+        {
+            return;
+        }
+        let mut prebuilt = HashMap::new();
+        for (leaf, machine, connection, title) in attached {
+            let pane =
+                self.attach_relay_terminal_pane(machine, title.into(), connection, window, cx);
+            prebuilt.insert(leaf, pane);
+        }
+        self.finish_tab_build(space_index, tab_index, saved, prebuilt, window, cx);
+        self.finish_restored_build(space_index, tab_index, window, cx);
+    }
+
+    /// Finish a restored tab's build: when it is the tab on screen, focus,
+    /// start its agents and select its machine; save and redraw either way.
+    fn finish_restored_build(
+        &mut self,
+        space: usize,
         tab_index: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let saved = self
-            .spaces
-            .get(space_index)
-            .and_then(|space| space.tabs.get(tab_index))
-            .and_then(|tab| tab.state.unbuilt())
-            .cloned();
-        let Some(saved) = saved else {
-            return;
-        };
+        let shown = self.current == space
+            && self.spaces[space].active == tab_index
+            && self
+                .spaces
+                .get(space)
+                .and_then(|space| space.tabs.get(tab_index))
+                .is_some_and(|tab| tab.is_built());
+        if shown {
+            self.focus_active(window, cx);
+            self.start_shown(window, cx);
+            self.selected_machine = self.spaces[space]
+                .tabs
+                .get(tab_index)
+                .and_then(|tab| self.tab_machine(&tab.state, cx));
+        }
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    /// Build the saved tab's `PaneTree` with its panes in place, keeping its
+    /// saved focus. A leaf `restore_pane_in_space` (or `prebuilt`) cannot
+    /// restore is dropped; a tab whose leaves are all gone is not shown.
+    fn finish_tab_build(
+        &mut self,
+        space_index: usize,
+        tab_index: usize,
+        saved: &SavedTab,
+        mut prebuilt: HashMap<usize, PaneId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let leaves = saved.layout.leaves();
         let mut built = Vec::new();
+        let mut leaf_index = 0usize;
         let tree = saved.layout.filter_map(&mut |pane: &SavedPane| {
-            let id = self.restore_pane_in_space(space_index, pane, window, cx);
+            let index = leaf_index;
+            leaf_index += 1;
+            let id = prebuilt
+                .remove(&index)
+                .or_else(|| self.restore_pane_in_space(space_index, pane, window, cx));
             built.push(id);
             id
         });
         let Some(tree) = tree else {
             // Nothing could be restored; keep the workspace empty if this
             // was its last tab, rather than silently launching another agent.
+            let tab_id = self.spaces[space_index]
+                .tabs
+                .get(tab_index)
+                .map(|tab| tab.id);
             self.spaces[space_index].tabs.remove(tab_index);
+            if let Some(tab_id) = tab_id {
+                self.spaces[space_index].pending_restores.remove(&tab_id);
+                self.spaces[space_index].waiting_restores.remove(&tab_id);
+            }
             tab_panel::after_removal(&mut self.spaces[space_index], tab_index);
             self.prune_tab_selection(cx);
             return;
@@ -1031,6 +1495,121 @@ impl Workspace {
             .unwrap_or_default();
         if let Some(tab) = self.spaces[space_index].tabs.get_mut(tab_index) {
             tab.state.set_built(tree, focused);
+        }
+    }
+
+    /// Build tab `tab_index` of workspace `space_index` if it is still an
+    /// unbuilt placeholder; `false` while it waits for a remote terminal to
+    /// attach or for a machine's listing to arrive.
+    pub(super) fn ensure_tab_built(
+        &mut self,
+        space_index: usize,
+        tab_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let saved = self
+            .spaces
+            .get(space_index)
+            .and_then(|space| space.tabs.get(tab_index))
+            .and_then(|tab| tab.state.unbuilt())
+            .cloned();
+        let Some(saved) = saved else {
+            return true;
+        };
+        let tab_id = self.spaces[space_index].tabs[tab_index].id;
+        if self.spaces[space_index].pending_restores.contains(&tab_id) {
+            return false;
+        }
+        match self.pending_remote_terminals(&saved, cx) {
+            RemoteRestore::Waiting => {
+                self.spaces[space_index].waiting_restores.insert(tab_id);
+                if self.spaces[space_index].restore_watch.is_none() {
+                    let watch = cx.observe_global_in::<crate::features::remote::Remote>(
+                        window,
+                        |this, window, cx| this.retry_waiting_restores(window, cx),
+                    );
+                    self.spaces[space_index].restore_watch = Some(watch);
+                }
+                return false;
+            }
+            RemoteRestore::Ready(pending) => {
+                self.spaces[space_index].waiting_restores.remove(&tab_id);
+                if !pending.is_empty() {
+                    self.spaces[space_index].pending_restores.insert(tab_id);
+                    let space_id = self.spaces[space_index].id;
+                    self.spawn_remote_terminal_restore(
+                        space_id, tab_id, saved, pending, window, cx,
+                    );
+                    return false;
+                }
+            }
+        }
+        self.finish_tab_build(space_index, tab_index, &saved, HashMap::new(), window, cx);
+        true
+    }
+
+    /// Retry the tabs waiting for a machine's session or terminal listing
+    /// when `Remote` changes; called on the global's observer.
+    pub(super) fn retry_waiting_restores(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .spaces
+            .iter()
+            .all(|space| space.waiting_restores.is_empty())
+        {
+            return;
+        }
+        let waiting: Vec<(usize, usize)> = self
+            .spaces
+            .iter()
+            .enumerate()
+            .flat_map(|(space, entry)| {
+                entry
+                    .waiting_restores
+                    .iter()
+                    .copied()
+                    .map(move |tab_id| (space, tab_id))
+            })
+            .collect();
+        for (space, tab_id) in waiting {
+            if !self
+                .spaces
+                .get(space)
+                .is_some_and(|entry| entry.waiting_restores.contains(&tab_id))
+            {
+                continue;
+            }
+            let Some(index) = self
+                .spaces
+                .get(space)
+                .and_then(|entry| entry.tabs.iter().position(|tab| tab.id == tab_id))
+            else {
+                if let Some(entry) = self.spaces.get_mut(space) {
+                    entry.waiting_restores.remove(&tab_id);
+                }
+                continue;
+            };
+            let was_active = self.current == space && self.spaces[space].active == index;
+            self.spaces[space].waiting_restores.remove(&tab_id);
+            let built = self.ensure_tab_built(space, index, window, cx);
+            let after = self
+                .spaces
+                .get(space)
+                .and_then(|entry| entry.tabs.iter().position(|tab| tab.id == tab_id));
+            match (after, built) {
+                (Some(index), true) => self.finish_restored_build(space, index, window, cx),
+                (None, _) => {
+                    if was_active && self.current == space {
+                        let active = self.spaces[space].active;
+                        self.activate(active, window, cx);
+                    } else {
+                        self.prune_tab_selection(cx);
+                        self.schedule_save(cx);
+                        cx.notify();
+                    }
+                }
+                (Some(_), false) => {}
+            }
         }
     }
 
@@ -1054,7 +1633,9 @@ impl Workspace {
             {
                 break;
             }
-            self.ensure_tab_built(space_index, active, window, cx);
+            if !self.ensure_tab_built(space_index, active, window, cx) {
+                break;
+            }
         }
         self.focus_active(window, cx);
         self.start_shown(window, cx);
@@ -1199,7 +1780,11 @@ impl Workspace {
     }
 
     /// Split the focused pane: with `what`, that kind and target; otherwise
-    /// the focused pane's kind in its folder (or on its file). `before`
+    /// what [`gentle_core::pane_split::plan`] says the focused pane splits
+    /// into: its own kind in its folder (or on its file) here, a new terminal
+    /// on the machine whose terminal it shows, a new agent session on the
+    /// machine whose session it follows — never one of this computer's — and
+    /// nothing for another machine's file (`gentle-shell-gpui#1`). `before`
     /// places the new pane before the focused one (left or above).
     pub(super) fn split(
         &mut self,
@@ -1223,42 +1808,142 @@ impl Workspace {
         let (kind, target) = match what {
             Some(what) => what,
             None => {
-                let pane = &self.panes[&focused];
-                // The relay terminal's workspace folder is only for tab
-                // placement; another machine's diff has no file here.
-                if pane
-                    .terminal_view()
-                    .is_some_and(|view| view.read(cx).is_remote())
-                    || pane.machine_folder(cx).is_some()
-                {
+                let Some(pane) = self.panes.get(&focused) else {
                     return;
+                };
+                match gentle_core::pane_split::plan(&self.split_facts(pane, cx)) {
+                    SplitPlan::Nothing => return,
+                    // Another machine's terminal: another terminal of that
+                    // machine, in the folder it lists for this shell, on the
+                    // side the split asked for, through the remote-terminal
+                    // path the layout menu's "Split with terminal" takes,
+                    // never from the local factory.
+                    SplitPlan::Remote {
+                        kind: SplitKind::Terminal,
+                        machine,
+                        folder,
+                    } => {
+                        let name = pane
+                            .terminal_view()
+                            .map(|view| view.read(cx).title())
+                            .unwrap_or_default();
+                        let start = crate::features::remote::terminal_machine(&machine, &name, cx)
+                            .map(|_| folder);
+                        self.open_terminal_at(
+                            &machine,
+                            start,
+                            SplitPlace {
+                                pane: focused,
+                                axis,
+                                before,
+                            },
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
+                    SplitPlan::Remote {
+                        machine, folder, ..
+                    } => {
+                        self.open_remote_agent_beside(
+                            &machine,
+                            &folder,
+                            SplitPlace {
+                                pane: focused,
+                                axis,
+                                before,
+                            },
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
+                    SplitPlan::Local { kind, target } => (pane_kind(kind), target),
                 }
-                // Browser pages aren't created by duplicating an existing stage.
-                let kind = if pane.item.kind == PaneKind::Browser {
-                    PaneKind::Agent
-                } else {
-                    pane.item.kind
-                };
-                let target = match (kind, &pane.path) {
-                    (PaneKind::File, Some(path)) => path.clone(),
-                    _ => self.pane_cwd(pane, cx),
-                };
-                (kind, target)
             }
         };
         let Some(pane) = self.new_pane(kind, target, None, None, window, cx) else {
             return;
         };
-        let room = self
-            .pane_sizes(window)
-            .into_iter()
-            .find(|(id, ..)| *id == focused)
-            .is_none_or(|(_, w, h)| fits_split(axis, w, h));
-        if !room {
+        if !self.has_split_room(focused, axis, window) {
             self.push_pane_tab(pane, window, cx);
             return;
         }
         self.split_built_pane(focused, pane, axis, before, window, cx);
+    }
+
+    /// Whether pane `pane` of the shown tab can be split along `axis` and
+    /// leave each side usable.
+    fn has_split_room(&self, pane: PaneId, axis: SplitAxis, window: &Window) -> bool {
+        self.tab().is_some_and(|tab| tab.state.contains(&pane))
+            && self
+                .pane_sizes(window)
+                .into_iter()
+                .find(|(id, ..)| *id == pane)
+                .is_none_or(|(_, w, h)| fits_split(axis, w, h))
+    }
+
+    /// A new agent session on the machine whose key is `machine`, in
+    /// `folder` there, `place`d in the shown tab (or a tab of its own when
+    /// that pane is gone or has no room): its machine starts it and answers
+    /// with the session the new pane follows, or with why it couldn't,
+    /// which shows.
+    fn open_remote_agent_beside(
+        &mut self,
+        machine: &str,
+        folder: &str,
+        place: SplitPlace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::features::remote;
+        let answer = remote::start_session(machine, folder, cx);
+        let machine = machine.to_owned();
+        cx.spawn_in(window, async move |this, cx| {
+            let started = match answer {
+                Ok(answer) => answer
+                    .recv()
+                    .await
+                    .unwrap_or_else(|_| Err(remote::NOT_CONNECTED.to_string())),
+                Err(why) => Err(why),
+            };
+            let _ = this.update_in(cx, |this, window, cx| match started {
+                Ok(session) => this.show_remote_agent(&machine, &session, place, window, cx),
+                Err(why) => window.push_notification(Notification::warning(why), cx),
+            });
+        })
+        .detach();
+    }
+
+    /// A pane of the shown workspace following the session `session` of the
+    /// machine whose key is `machine`: `place`d beside a pane of the shown
+    /// tab while that pane is there and there is room, else as a tab of its
+    /// own. Its machine gone meanwhile says why instead.
+    fn show_remote_agent(
+        &mut self,
+        machine: &str,
+        session: &str,
+        place: SplitPlace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let at = match crate::features::remote::session_ref(machine, session, cx) {
+            Ok(at) => at,
+            Err(why) => {
+                window.push_notification(Notification::warning(why), cx);
+                return;
+            }
+        };
+        // The tab's own folder here: the new pane's session runs on its own
+        // machine, in the folder asked for there.
+        let cwd = self.root();
+        let session = cx.new(|cx| SessionView::new_remote(cwd.clone(), at, window, cx));
+        let pane = self.agent_pane(session, cwd, None, window, cx);
+        if self.has_split_room(place.pane, place.axis, window) {
+            self.split_built_pane(place.pane, pane, place.axis, place.before, window, cx);
+        } else {
+            self.push_pane_tab(pane, window, cx);
+        }
     }
 
     pub(super) fn split_built_pane(
@@ -1679,8 +2364,34 @@ impl Workspace {
         self.activate(index + shown.unwrap_or(0), window, cx);
     }
 
+    /// Close `pane` because a person pressed its X or ran a close action:
+    /// ask first, then close it exactly as [`Self::close_pane`] does. A pane
+    /// with nothing to lose is asked about too, since the X is easy to hit
+    /// by mistake; unsaved edits and a working agent answer in the
+    /// "Close anyway?" modal instead.
+    pub(super) fn request_pane_close(
+        &mut self,
+        pane: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let unsaved = self.unsaved_titles([pane], cx);
+        let busy = self.busy_titles([pane], cx);
+        if !unsaved.is_empty() || !busy.is_empty() {
+            self.confirm_close(unsaved, busy, window, cx, move |this, window, cx| {
+                this.close_pane_now(pane, window, cx)
+            });
+            return;
+        }
+        let title = self.pane_title(pane);
+        self.confirm_plain_close(title, window, cx, move |this, window, cx| {
+            this.close_pane(pane, window, cx)
+        });
+    }
+
     /// Close `pane`, asking first when it holds unsaved edits or its agent
-    /// is working or waiting on you.
+    /// is working or waiting on you. A session or terminal asking to close
+    /// comes through here, and is not asked anything it did not ask for.
     pub(super) fn close_pane(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
         if self.end_relay_pane(pane, window, cx) {
             return;
@@ -1744,6 +2455,60 @@ impl Workspace {
             .collect()
     }
 
+    /// The confirmation modal every close shares: `then` runs only when the
+    /// person accepts; Cancel and Esc close just the modal.
+    fn alert_close(
+        &mut self,
+        title: String,
+        description: String,
+        ok: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        // The alert's build closure is `Fn`: the title and buttons are cloned.
+        let cancel = language::text(cx, "workspace.close.cancel");
+        let this = cx.entity().downgrade();
+        let then = Rc::new(then);
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (this, then) = (this.clone(), then.clone());
+            alert
+                .title(title.clone())
+                .description(description.clone())
+                .ok_text(ok.clone())
+                .cancel_text(cancel.clone())
+                .ok_variant(ButtonVariant::Danger)
+                .show_cancel(true)
+                .on_ok(move |_, window, cx| {
+                    let (then, this) = (then.clone(), this.clone());
+                    // Run once this modal has closed: a dialog opened from
+                    // here (the last-tab question) would still be the newest
+                    // one when this modal's own close ran, and that close
+                    // dismisses the newest.
+                    window.defer(cx, move |window, cx| {
+                        let _ = this.update(cx, |this, cx| then(this, window, cx));
+                    });
+                    true
+                })
+        });
+    }
+
+    /// "Close “<name>”?" for a close a person asked for with nothing to
+    /// lose: the modal names what would go, and `then` runs only on confirm.
+    pub(super) fn confirm_plain_close(
+        &mut self,
+        target: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let title =
+            language::text(cx, "workspace.close.confirm_title").replace("{}", &quoted(&target));
+        let description = language::text(cx, "workspace.close.confirm_body");
+        let ok = language::text(cx, "workspace.close.ok_plain");
+        self.alert_close(title, description, ok, window, cx, then);
+    }
+
     /// "Close anyway?" for files with unsaved edits and agents at work;
     /// `then` runs only on confirm.
     pub(super) fn confirm_close(
@@ -1757,7 +2522,7 @@ impl Workspace {
         let names = |titles: &[SharedString]| {
             titles
                 .iter()
-                .map(|t| format!("\u{201c}{}\u{201d}", t.trim_end_matches(" •")))
+                .map(|t| quoted(t))
                 .collect::<Vec<_>>()
                 .join(", ")
         };
@@ -1830,22 +2595,7 @@ impl Workspace {
         } else {
             language::text(cx, "workspace.close.ok_busy")
         };
-        let this = cx.entity().downgrade();
-        let then = Rc::new(then);
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let (this, then) = (this.clone(), then.clone());
-            alert
-                .title(title.clone())
-                .description(description.clone())
-                .ok_text(ok.clone())
-                .ok_variant(ButtonVariant::Danger)
-                .show_cancel(true)
-                .on_ok(move |_, window, cx| {
-                    let then = then.clone();
-                    let _ = this.update(cx, |this, cx| then(this, window, cx));
-                    true
-                })
-        });
+        self.alert_close(title, description, ok, window, cx, then);
     }
 
     pub(super) fn close_pane_now(
@@ -1864,7 +2614,7 @@ impl Workspace {
         if self.spaces[space].tabs[index].state.len() == 1 {
             self.close_tab_now(index, window, cx);
         } else {
-            self.close_panes_now_in_tab(space, index, &[pane], window, cx);
+            self.close_panes_now_in_tab(space, index, &[pane], AfterClose::Person, window, cx);
         }
     }
 
@@ -1873,11 +2623,12 @@ impl Workspace {
         space: usize,
         index: usize,
         panes: &[PaneId],
+        after: AfterClose,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if panes.len() == self.spaces[space].tabs[index].state.len() {
-            self.close_tab_now_in_space(space, index, window, cx);
+            self.close_tab_now_in_space(space, index, after, window, cx);
             return;
         }
         self.remember_close(space, index, panes, cx);
@@ -1894,10 +2645,21 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The open session that follows tab `closed` in the workspace's sidebar
+    /// order, else the one just above it, else `None` (it was the only one).
+    fn sidebar_tab_after(&self, space: usize, closed: usize, cx: &App) -> Option<usize> {
+        let ids: Vec<usize> = self
+            .tab_display_order(space, cx)
+            .into_iter()
+            .filter_map(|i| self.spaces.get(space)?.tabs.get(i).map(|tab| tab.id))
+            .collect();
+        gentle_core::workspaces::tab_after_close(&ids, closed)
+    }
+
     /// Close tab `index`, asking first when any of its panes holds unsaved
     /// edits or an agent at work.
     pub(super) fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_tab_in_space(self.current, index, window, cx);
+        self.close_tab_in_space(self.current, index, AfterClose::Person, window, cx);
     }
 
     /// Close a tab from a sidebar row or menu, resolving its current index
@@ -1916,7 +2678,7 @@ impl Workspace {
                 .map(|index| (space, index))
         });
         if let Some((space, index)) = target {
-            self.close_tab_in_space(space, index, window, cx);
+            self.close_tab_in_space(space, index, AfterClose::Sidebar, window, cx);
         }
     }
 
@@ -1926,6 +2688,7 @@ impl Workspace {
         &mut self,
         space: usize,
         index: usize,
+        after: AfterClose,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1933,16 +2696,40 @@ impl Workspace {
             return;
         };
         if !tab.is_built() {
-            self.close_unbuilt_tab(space, index, window, cx);
+            self.close_unbuilt_tab(space, index, after, window, cx);
             return;
         }
-        if self.ask_remote_close(space, index, window, cx) {
+        if self.ask_remote_close(space, index, after, window, cx) {
             return;
         }
         let leaves = self.spaces[space].tabs[index].leaves();
         let unsaved = self.unsaved_titles(leaves.clone(), cx);
         let busy = self.busy_titles(leaves, cx);
-        self.close_tab_after_checks(space, index, unsaved, busy, window, cx);
+        let checks = CloseChecks { unsaved, busy };
+        if !checks.unsaved.is_empty() || !checks.busy.is_empty() {
+            self.close_tab_after_checks(space, index, after, checks, window, cx);
+            return;
+        }
+        // Nothing to lose: the X still asks, since it is easy to hit by
+        // mistake. The modal names the tab as its row does.
+        let tab = &self.spaces[space].tabs[index];
+        let (id, title) = (
+            tab.id,
+            tab.state
+                .focused()
+                .map_or_else(SharedString::default, |pane| self.pane_title(pane)),
+        );
+        let then = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            // The tab may have moved while the dialog was open.
+            let index = this
+                .spaces
+                .get(space)
+                .and_then(|s| s.tabs.iter().position(|t| t.id == id));
+            if let Some(index) = index {
+                this.request_tab_close(space, index, after, window, cx);
+            }
+        };
+        self.confirm_plain_close(title, window, cx, then);
     }
 
     /// Close tab `index` once its unsaved files and busy agents were settled:
@@ -1951,13 +2738,13 @@ impl Workspace {
         &mut self,
         space: usize,
         index: usize,
-        unsaved: Vec<SharedString>,
-        busy: Vec<SharedString>,
+        after: AfterClose,
+        CloseChecks { unsaved, busy }: CloseChecks,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if unsaved.is_empty() && busy.is_empty() {
-            self.request_tab_close(space, index, window, cx);
+            self.request_tab_close(space, index, after, window, cx);
             return;
         }
         let Some(id) = self
@@ -1975,7 +2762,7 @@ impl Workspace {
                 .get(space)
                 .and_then(|s| s.tabs.iter().position(|t| t.id == id));
             if let Some(index) = index {
-                this.request_tab_close(space, index, window, cx);
+                this.request_tab_close(space, index, after, window, cx);
             }
         };
         self.confirm_close(unsaved, busy, window, cx, then);
@@ -1985,13 +2772,14 @@ impl Workspace {
         &mut self,
         space: usize,
         index: usize,
+        after: AfterClose,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let mut panes = self.spaces[space].tabs[index].leaves();
         panes.retain(|pane| !self.end_relay_pane(*pane, window, cx));
         if !panes.is_empty() {
-            self.close_panes_now_in_tab(space, index, &panes, window, cx);
+            self.close_panes_now_in_tab(space, index, &panes, after, window, cx);
         }
     }
 
@@ -2027,7 +2815,7 @@ impl Workspace {
                     agent.update(cx, |agent, _| agent.leave_running());
                 }
             }
-            this.close_tab_now_in_space(space, index, window, cx);
+            this.close_tab_now_in_space(space, index, AfterClose::Person, window, cx);
         };
         if unsaved.is_empty() {
             leave(self, window, cx);
@@ -2040,6 +2828,7 @@ impl Workspace {
         &mut self,
         space: usize,
         index: usize,
+        after: AfterClose,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2068,8 +2857,9 @@ impl Workspace {
             }
             self.closed.push(closed);
         }
+        let next = self.after_tab(space, tab_id, after, cx);
         self.spaces[space].tabs.remove(index);
-        self.finish_tab_close(space, index, window, cx);
+        self.finish_tab_close(space, index, after, next, window, cx);
     }
 
     pub(super) fn close_tab_now(
@@ -2078,53 +2868,142 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.close_tab_now_in_space(self.current, index, window, cx);
+        self.close_tab_now_in_space(self.current, index, AfterClose::Person, window, cx);
+    }
+
+    /// The tab the shown workspace goes to once tab `closing` leaves it:
+    /// `Some` its id for a sidebar close or a session closing on purpose,
+    /// `None` to keep the tab shown before it.
+    fn after_tab(
+        &self,
+        space: usize,
+        closing: usize,
+        after: AfterClose,
+        cx: &App,
+    ) -> Option<usize> {
+        match after {
+            AfterClose::Person => None,
+            AfterClose::Sidebar | AfterClose::Session => self.sidebar_tab_after(space, closing, cx),
+        }
     }
 
     fn close_tab_now_in_space(
         &mut self,
         space: usize,
         index: usize,
+        after: AfterClose,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if index >= self.spaces[space].tabs.len() {
             return;
         }
+        let tab_id = self.spaces[space].tabs[index].id;
+        let next = self.after_tab(space, tab_id, after, cx);
         let leaves = self.spaces[space].tabs[index].leaves();
-        self.remember_close(space, index, &leaves, cx);
+        if after != AfterClose::Session {
+            self.remember_close(space, index, &leaves, cx);
+        }
         let tab = self.spaces[space].tabs.remove(index);
         for pane in tab.leaves() {
             self.drop_pane(pane, cx);
         }
-        self.finish_tab_close(space, index, window, cx);
+        self.finish_tab_close(space, index, after, next, window, cx);
     }
 
     fn finish_tab_close(
         &mut self,
         space: usize,
         index: usize,
+        after: AfterClose,
+        next: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let was_shown = self.spaces[space].active == index;
         tab_panel::after_removal(&mut self.spaces[space], index);
         self.prune_tab_selection(cx);
-        self.announce_close(window, cx);
+        if after != AfterClose::Session {
+            self.announce_close(window, cx);
+        }
         if space == self.current && !self.spaces[space].tabs.is_empty() {
-            self.activate(self.spaces[space].active, window, cx);
+            // A sidebar row's × or a session closed on purpose leaves the
+            // person on the next open session in the sidebar's order; any
+            // other close goes back to the tab shown before it.
+            let next = next
+                .filter(|_| was_shown)
+                .and_then(|id| self.spaces[space].tabs.iter().position(|t| t.id == id));
+            match (after, was_shown) {
+                // A session closed elsewhere, on a tab that wasn't the one on
+                // screen: nothing is shown in its place and the keyboard stays
+                // where the person left it.
+                (AfterClose::Session, false) => {
+                    self.schedule_save(cx);
+                    cx.notify();
+                }
+                _ => {
+                    self.activate(next.unwrap_or(self.spaces[space].active), window, cx);
+                }
+            }
         } else {
-            // Closing the last tab leaves an empty workspace with no pane to
-            // own the keyboard: keep the root handle focused so the
-            // window-level shortcuts stay reachable there.
+            // Only the workspace on screen owns the keyboard: emptying a
+            // background one leaves the focus where the person is looking.
+            // The shown workspace emptied leaves no pane to own it, so its
+            // root handle keeps it and the window-level shortcuts stay
+            // reachable there.
             if space == self.current {
                 self.focus_active(window, cx);
             }
             self.schedule_save(cx);
             cx.notify();
-            if self.spaces[space].tabs.is_empty() {
+            if self.spaces[space].tabs.is_empty() && after != AfterClose::Session {
                 self.after_last_tab(space, window, cx, |_, _, _, _| {});
             }
         }
+    }
+
+    /// The session of pane `pane` ended on purpose (this window's sidebar ×,
+    /// or another client like the phone): nothing of it is left to show, so
+    /// its tab goes with it — without asking, without a reopen notice, and
+    /// without stealing the focus when it wasn't the one on screen. The
+    /// shown workspace then shows the next open session in the sidebar's
+    /// order, or its empty state when none is left.
+    pub(super) fn close_closed_session(
+        &mut self,
+        pane: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(space) = self
+            .spaces
+            .iter()
+            .position(|s| s.tabs.iter().any(|t| t.state.contains(&pane)))
+        else {
+            return;
+        };
+        let Some(index) = self.spaces[space]
+            .tabs
+            .iter()
+            .position(|t| t.state.contains(&pane))
+        else {
+            return;
+        };
+        if self.spaces[space].tabs[index].state.len() > 1 {
+            // Beside other panes in a split: only the closed session goes.
+            self.spaces[space].tabs[index].state.remove_pane(&pane);
+            self.drop_pane(pane, cx);
+            if space == self.current && self.focused_pane() == Some(pane) {
+                self.focus_active(window, cx);
+            }
+            self.schedule_save(cx);
+            cx.notify();
+            return;
+        }
+        let tab_id = self.spaces[space].tabs[index].id;
+        let next = self.sidebar_tab_after(space, tab_id, cx);
+        self.spaces[space].tabs.remove(index);
+        self.drop_pane(pane, cx);
+        self.finish_tab_close(space, index, AfterClose::Session, next, window, cx);
     }
 
     pub(super) fn swap_panes(&mut self, a: PaneId, b: PaneId, cx: &mut Context<Self>) {
@@ -2141,6 +3020,56 @@ impl Workspace {
             cx.notify();
         }
     }
+}
+
+/// Where a split puts the pane it opens: beside `pane` of the shown tab
+/// along `axis`, before it when `before`.
+#[derive(Clone, Copy)]
+struct SplitPlace {
+    pane: PaneId,
+    axis: SplitAxis,
+    before: bool,
+}
+
+/// Where a new relay terminal goes: `beside` a pane along the side tiling
+/// picks, or `place`d as the split that opened it asked.
+#[derive(Clone, Copy)]
+enum RelayTerminalPlace {
+    Beside(Option<PaneId>),
+    Split(SplitPlace),
+}
+
+/// `kind` as a split's rule ([`gentle_core::pane_split`]) names it.
+fn split_kind(kind: PaneKind) -> gentle_core::pane_split::SplitKind {
+    use gentle_core::pane_split::SplitKind;
+    match kind {
+        PaneKind::Agent => SplitKind::Agent,
+        PaneKind::Browser => SplitKind::Browser,
+        PaneKind::Terminal => SplitKind::Terminal,
+        PaneKind::File => SplitKind::File,
+        PaneKind::History => SplitKind::History,
+        PaneKind::Canvas => SplitKind::Canvas,
+        PaneKind::Tower => SplitKind::Tower,
+    }
+}
+
+/// The pane kind a split's rule ([`gentle_core::pane_split`]) opens here.
+fn pane_kind(kind: gentle_core::pane_split::SplitKind) -> PaneKind {
+    use gentle_core::pane_split::SplitKind;
+    match kind {
+        SplitKind::Agent => PaneKind::Agent,
+        SplitKind::Browser => PaneKind::Browser,
+        SplitKind::Terminal => PaneKind::Terminal,
+        SplitKind::File => PaneKind::File,
+        SplitKind::History => PaneKind::History,
+        SplitKind::Canvas => PaneKind::Canvas,
+        SplitKind::Tower => PaneKind::Tower,
+    }
+}
+
+/// A title in curly quotes, without the bullet an unsaved file carries.
+fn quoted(title: &str) -> String {
+    format!("\u{201c}{}\u{201d}", title.trim_end_matches(" •"))
 }
 
 /// The agents of a tab closed before it was built, never attached, end in
@@ -2162,12 +3091,18 @@ pub(super) fn close_unbuilt_agents(saved: &SavedTab, cx: &mut App) {
 mod tests {
     use std::path::PathBuf;
     use std::rc::Rc;
+    use std::time::Duration;
 
     use gpui_kit::component::WindowExt as _;
-    use gpui_kit::{AppContext as _, Context, EntityId, TestAppContext, Window};
+    use gpui_kit::{
+        AppContext as _, Context, Entity, EntityId, TestAppContext, VisualTestContext, Window,
+    };
 
     use super::super::Invisible;
+    use super::super::last_tab::tests::tracked_panes;
+    use super::super::render::tests::drawn_workspaces;
     use super::super::tab_panel::tests::with_workspace;
+    use super::super::{ClosePane, Pane};
     use super::{
         DropZone, PaneId, PaneKind, PaneTree, SavedPane, SavedTab, Space, SplitAxis, Tab, TabState,
         Workspace,
@@ -2445,74 +3380,215 @@ mod tests {
         assert_eq!(followed, (Some(expected.clone()), Some(expected)));
     }
 
+    /// Splitting a pane that shows another machine's terminal — from Split
+    /// Right, Split Down, Split Left, Split Up and Tile, the ways the leader,
+    /// the chords, the layout menu and the palette split — opens a second
+    /// terminal of that same machine in the folder it lists for the shell,
+    /// beside it, through the remote-terminal path: never a shell from the
+    /// local factory, never a tab of its own, and the pane split stays as it
+    /// was.
     #[gpui::test]
     fn relay_terminal_same_kind_split_never_uses_local_factory(cx: &mut TestAppContext) {
         use std::cell::Cell;
-        use std::net::{TcpListener, TcpStream};
+        use std::time::{Duration, Instant};
 
         use pi_rpc::remote::{Connection, Stream};
 
-        use crate::features::remote::RelayTerminal;
+        use crate::features::remote::{self, RelayTerminal, SavedMachine, TerminalInfo};
 
-        let space = Space::new("A".into(), std::env::temp_dir());
-        with_workspace(cx, vec![space], 0, |ws, window, cx| {
-            let calls = Rc::new(Cell::new(0));
+        cx.executor().allow_parking();
+        let calls = Rc::new(Cell::new(0));
+        let cases = [
+            ("Split Right", SplitAxis::Horizontal, false),
+            ("Split Down", SplitAxis::Vertical, false),
+            ("Split Left", SplitAxis::Horizontal, true),
+            ("Split Up", SplitAxis::Vertical, true),
+            ("Tile", SplitAxis::Horizontal, false),
+        ];
+        for (index, (label, axis, before)) in cases.into_iter().enumerate() {
+            let space = Space::new("A".into(), std::env::temp_dir());
+            let (workspace, mut cx) =
+                super::super::render::tests::drawn_workspace(cx, space, 1280., 1.);
             let counter = calls.clone();
-            let mut factories = PaneFactories::get(cx);
-            let local_terminal = factories.terminal.take().unwrap();
-            factories.terminal = Some(Rc::new(move |cwd, window, cx| {
-                counter.set(counter.get() + 1);
-                local_terminal(cwd, window, cx)
-            }));
-            cx.set_global(factories);
-
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let desktop = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-            let (_peer, _) = listener.accept().unwrap();
-            let connection = Connection::plain(Stream::Tcp(desktop), "relay".into()).unwrap();
-            let terminal = RelayTerminal::for_test(connection, "shell");
-            ws.show_relay_terminal(
-                "relay".into(),
-                "Remote shell".into(),
-                terminal,
-                None,
-                window,
-                cx,
-            );
-            let relay = ws.focused_pane().unwrap();
-            let original_tab = ws.tab().unwrap().id;
-            let original_view = ws.panes[&relay].item.view.entity_id();
-
-            let outcomes =
-                [Some(SplitAxis::Horizontal), Some(SplitAxis::Vertical), None].map(|axis| {
-                    // On the unfixed build, refocus the relay after each local pane opens.
-                    if ws.focused_pane() != Some(relay) {
-                        ws.activate(0, window, cx);
-                        ws.focus_pane(relay, window, cx);
+            cx.update(|_, cx| {
+                let mut factories = PaneFactories::get(cx);
+                let local_terminal = factories.terminal.take().unwrap();
+                factories.terminal = Some(Rc::new(move |cwd, window, cx| {
+                    counter.set(counter.get() + 1);
+                    local_terminal(cwd, window, cx)
+                }));
+                cx.set_global(factories);
+            });
+            let pair = || {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let desktop = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+                let (relay, _) = listener.accept().unwrap();
+                (
+                    Connection::plain(Stream::Tcp(desktop), "relay".into()).unwrap(),
+                    Connection::plain(Stream::Tcp(relay), "desktop".into()).unwrap(),
+                )
+            };
+            let hello = serde_json::json!({"type":"hello", "version":1, "terminalSessions":true});
+            let saved = SavedMachine {
+                name: "studio".into(),
+                host: "127.0.0.1".into(),
+                port: 1,
+                fingerprint: format!("SHA256:studio{index}"),
+            };
+            let (follower, _follower_peer) = pair();
+            cx.update(|_, cx| {
+                remote::load(None, None, false, cx);
+                remote::serve_machine(saved.clone(), follower, &hello, Vec::new(), cx);
+                remote::set_terminal_list(
+                    &saved.fingerprint,
+                    vec![TerminalInfo {
+                        terminal: "shell".into(),
+                        cwd: "/srv/app".into(),
+                    }],
+                    cx,
+                );
+                cx.set_global(remote::TestTerminalConnections::default());
+            });
+            let (shell, _shell_peer) = pair();
+            let (relay, original_view, original_tab) = cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    ws.show_relay_terminal(
+                        saved.fingerprint.clone(),
+                        "studio · Terminal".into(),
+                        RelayTerminal::for_test(shell, "shell"),
+                        None,
+                        window,
+                        cx,
+                    );
+                    let relay = ws.focused_pane().unwrap();
+                    let view = ws.panes[&relay].item.view.entity_id();
+                    (relay, view, ws.tab().unwrap().id)
+                })
+            });
+            let (desktop, machine) = pair();
+            cx.update(|_, cx| {
+                cx.global_mut::<remote::TestTerminalConnections>()
+                    .0
+                    .push_back((desktop, hello.clone()));
+            });
+            cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    if label == "Tile" {
+                        ws.tile(None, window, cx);
+                    } else {
+                        ws.split(axis, None, before, window, cx);
                     }
-                    match axis {
-                        Some(axis) => ws.split(axis, None, false, window, cx),
-                        None => ws.tile(None, window, cx),
-                    }
-                    let tab = ws.tab().unwrap();
-                    let unchanged = ws.space().unwrap().tabs.len() == 1
-                        && tab.id == original_tab
-                        && tab.built_tree() == Some(&PaneTree::Leaf(relay))
-                        && ws.focused_pane() == Some(relay)
-                        && ws.panes[&relay].item.view.entity_id() == original_view
-                        && ws.panes[&relay]
-                            .terminal_view()
-                            .unwrap()
-                            .read(cx)
-                            .follows_terminal("relay", "shell");
-                    (calls.replace(0), unchanged)
                 });
+            });
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                assert_eq!(
+                    cx.global::<remote::TestTerminalConnections>().0.len(),
+                    0,
+                    "{label}: the split did not ask the machine for a terminal"
+                );
+            });
+            let opened = {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let incoming = machine.incoming();
+                loop {
+                    cx.run_until_parked();
+                    if let Ok(record) = incoming.try_recv() {
+                        break record;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "{label}: the machine received no terminal_open"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
             assert_eq!(
-                outcomes,
-                [(0, true); 3],
-                "local factory calls and unchanged relay pane after Split Right, Split Down, Tile"
+                opened,
+                serde_json::json!({"type":"terminal_open", "id":"open", "cwd":"/srv/app",
+                    "rows":24, "cols":80}),
+                "{label}"
             );
-        });
+            machine
+                .send(
+                    &serde_json::json!({"type":"terminal_opened", "id":"open", "terminal":"split"}),
+                )
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    let _ = window.draw(cx);
+                });
+                if workspace.read_with(&cx, |ws, cx| {
+                    ws.relay_terminal_pane(&saved.fingerprint, "split", cx)
+                        .is_some()
+                }) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{label}: the second terminal never opened beside the pane"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            cx.update(|window, cx| {
+                assert_eq!(
+                    window.notifications(cx).len(),
+                    0,
+                    "{label}: a notification showed"
+                );
+                workspace.update(cx, |ws, cx| {
+                    let pane = ws
+                        .relay_terminal_pane(&saved.fingerprint, "split", cx)
+                        .unwrap()
+                        .0;
+                    assert_eq!(
+                        calls.get(),
+                        0,
+                        "{label}: the local terminal factory opened it"
+                    );
+                    assert_eq!(
+                        ws.focused_pane(),
+                        Some(pane),
+                        "{label}: the new terminal has no focus"
+                    );
+                    assert_eq!(
+                        ws.space().unwrap().tabs.len(),
+                        1,
+                        "{label}: it opened a tab of its own"
+                    );
+                    let tab = ws.tab().unwrap();
+                    assert_eq!(tab.id, original_tab, "{label}: another tab");
+                    // On the side asked for: before the pane when Split Left
+                    // or Split Up, after it when Split Right or Split Down,
+                    // and along the longer side when tiled.
+                    let tree = if before {
+                        leaf_split(axis, pane, relay)
+                    } else {
+                        leaf_split(axis, relay, pane)
+                    };
+                    assert_eq!(
+                        tab.built_tree(),
+                        Some(&tree),
+                        "{label}: not beside the pane on the side asked for"
+                    );
+                    assert_eq!(
+                        ws.panes[&relay].item.view.entity_id(),
+                        original_view,
+                        "{label}: the pane that was split changed"
+                    );
+                    let view = ws.panes[&pane].terminal_view().unwrap();
+                    let view = view.read(cx);
+                    assert!(view.is_remote(), "{label}: not a remote terminal");
+                    assert_eq!(
+                        view.relay_machine(),
+                        Some(saved.fingerprint.as_str()),
+                        "{label}: another machine's terminal"
+                    );
+                });
+            });
+        }
     }
 
     fn views(ws: &Workspace, panes: &[PaneId]) -> Vec<EntityId> {
@@ -2588,6 +3664,7 @@ mod tests {
                     session: None,
                     title: None,
                     served: None,
+                    remote: None,
                 }),
                 pinned: false,
                 focused: 0,
@@ -2851,6 +3928,7 @@ mod tests {
             session: Some(conversation),
             title: Some("Saved conversation".into()),
             served: None,
+            remote: None,
         };
         let space = Space::new("shop".into(), std::env::temp_dir());
         with_workspace(cx, vec![space], 0, move |workspace, window, cx| {
@@ -2878,6 +3956,7 @@ mod tests {
             session: Some(conversation),
             served: None,
             title: None,
+            remote: None,
         };
         let space = Space::new("shop".into(), root.clone());
         with_workspace(cx, vec![space], 0, move |workspace, window, cx| {
@@ -2891,5 +3970,485 @@ mod tests {
             assert_eq!(window.notifications(cx).len(), 0);
         });
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The × on a sidebar row of the shown workspace leaves the workspace on
+    /// the next open session in the sidebar's order, not on the tab read
+    /// before it: local sessions close from their sidebar row too. The × asks
+    /// first, so the press is answered before the tab goes.
+    #[gpui::test]
+    fn a_sidebars_close_focuses_the_next_open_session_in_sidebar_order(cx: &mut TestAppContext) {
+        use gentle_core::workspaces::TabStamps;
+
+        let (workspace, mut cx) = drawn_space(cx);
+        let ids = cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                for _ in 0..3 {
+                    ws.open_workspace_tab(0, PaneKind::Terminal, window, cx);
+                }
+                let ids: Vec<usize> = ws.spaces[0].tabs.iter().map(|tab| tab.id).collect();
+                // Opened in order, so the sidebar draws them newest first:
+                // [ids[2], ids[1], ids[0]].
+                for (n, id) in ids.iter().enumerate() {
+                    ws.tab_stamps.insert(
+                        *id,
+                        TabStamps {
+                            opened: (n + 1) as u64,
+                            active: 0,
+                        },
+                    );
+                }
+                ws.activate(1, window, cx);
+                ids
+            })
+        });
+        draw(&mut cx);
+        cx.update(|_, cx| {
+            let ws = workspace.read(cx);
+            assert_eq!(ws.tab().unwrap().id, ids[1]);
+            assert_eq!(
+                ws.spaces[0].previous,
+                Some(ids[2]),
+                "the tab read before it is the one above it in the sidebar"
+            );
+        });
+
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.close_tab_by_id(ids[1], window, cx))
+        });
+        draw(&mut cx);
+        cx.update(|window, cx| assert!(window.has_active_dialog(cx), "the X asks first"));
+        answer(&mut cx, "enter");
+        cx.update(|window, cx| {
+            let asking = window.has_active_dialog(cx);
+            let ws = workspace.read(cx);
+            assert!(!asking, "one answer closes it");
+            assert_eq!(
+                ws.spaces[0]
+                    .tabs
+                    .iter()
+                    .map(|tab| tab.id)
+                    .collect::<Vec<_>>(),
+                vec![ids[0], ids[2]],
+                "the closed session's tab is gone"
+            );
+            assert_eq!(
+                ws.tab().unwrap().id,
+                ids[0],
+                "the next open session in the sidebar's order, not the one shown before"
+            );
+        });
+    }
+
+    /// A workspace drawn as its window's root, so a dialog shows and the
+    /// keyboard reaches it. Its panes take the keyboard, as real ones do.
+    fn drawn_space(cx: &mut TestAppContext) -> (Entity<Workspace>, VisualTestContext) {
+        let space = Space::new("A".into(), std::env::temp_dir());
+        let (workspace, mut cx) = drawn_workspaces(cx, vec![space], 0, 1000., 1.);
+        tracked_panes(&mut cx);
+        cx.update(|window, cx| {
+            window.activate_window();
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+        });
+        draw(&mut cx);
+        (workspace, cx)
+    }
+
+    fn draw(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    /// Answers the dialog on screen with `key` and waits out its exit, so
+    /// the focus it remembered is back.
+    fn answer(cx: &mut VisualTestContext, key: &str) {
+        draw(cx);
+        cx.simulate_keystrokes(key);
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(500));
+        draw(cx);
+    }
+
+    fn tab_ids(ws: &Workspace) -> Vec<usize> {
+        ws.spaces[0].tabs.iter().map(|t| t.id).collect()
+    }
+
+    /// Opens a quiet agent tab: its session is inert, so it is neither
+    /// running nor waiting on you.
+    fn agent_tab(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) -> PaneId {
+        let saved = SavedPane {
+            kind: PaneKind::Agent,
+            cwd: std::env::temp_dir(),
+            path: None,
+            session: None,
+            title: Some("Quiet agent".into()),
+            served: None,
+            remote: None,
+        };
+        let pane = ws.restore_pane_in_space(0, &saved, window, cx).unwrap();
+        ws.push_pane_tab(pane, window, cx);
+        pane
+    }
+
+    /// A pane of an agent in the middle of a turn, in no tab yet.
+    fn busy_agent_pane(ws: &mut Workspace, cx: &mut Context<Workspace>) -> PaneId {
+        let item = PaneItem {
+            kind: PaneKind::Agent,
+            view: cx.new(|_| Invisible).into(),
+            focus: cx.focus_handle(),
+            title: Rc::new(|_| "Busy agent".into()),
+            unsaved: None,
+        };
+        let id = ws.alloc_id();
+        ws.panes.insert(
+            id,
+            Pane {
+                item,
+                session: None,
+                cwd: std::env::temp_dir(),
+                path: None,
+                session_file: None,
+                conversation: 0,
+                title: "Busy agent".into(),
+                running: true,
+                needs_you: false,
+                todo: None,
+                done_unseen: false,
+                seen_run: 0,
+                _subscriptions: Vec::new(),
+            },
+        );
+        id
+    }
+
+    /// The X of a sidebar row on a quiet agent tab asks first: Esc closes
+    /// only the modal and leaves everything as it was; Enter closes that tab
+    /// and no second dialog follows.
+    #[gpui::test]
+    fn closing_an_agent_tab_asks_first(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = drawn_space(cx);
+        let (agent_tab_id, agent, other) = cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let agent = agent_tab(ws, window, cx);
+                let agent_tab_id = ws.tab().unwrap().id;
+                let (other, _) = open_terminal_tab(ws, window, cx);
+                (agent_tab_id, agent, other)
+            })
+        });
+        draw(&mut cx);
+        let before = cx.update(|window, cx| {
+            let ws = workspace.read(cx);
+            assert_eq!(
+                ws.pane_title(agent).as_ref(),
+                "Quiet agent",
+                "the row names the pane"
+            );
+            (ws.snapshot(cx), window.focused(cx))
+        });
+
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.close_tab_by_id(agent_tab_id, window, cx))
+        });
+        draw(&mut cx);
+        cx.update(|window, cx| {
+            let asking = window.has_active_dialog(cx);
+            let ws = workspace.read(cx);
+            assert!(asking, "the X asks first");
+            assert_eq!(tab_ids(ws), [agent_tab_id, other], "nothing closed yet");
+            assert!(ws.panes.contains_key(&agent));
+        });
+
+        answer(&mut cx, "escape");
+        cx.update(|window, cx| {
+            let asking = window.has_active_dialog(cx);
+            let ws = workspace.read(cx);
+            assert!(!asking, "Esc closed the modal");
+            assert_eq!(tab_ids(ws), [agent_tab_id, other]);
+            assert!(ws.panes.contains_key(&agent), "its session stays");
+            assert_eq!(ws.snapshot(cx), before.0, "the layout is as it was");
+            assert_eq!(window.focused(cx), before.1, "and so is the keyboard");
+        });
+
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.close_tab_by_id(agent_tab_id, window, cx))
+        });
+        draw(&mut cx);
+        cx.update(|window, cx| assert!(window.has_active_dialog(cx), "the X asks again"));
+        answer(&mut cx, "enter");
+        cx.update(|window, cx| {
+            let asking = window.has_active_dialog(cx);
+            let ws = workspace.read(cx);
+            assert!(!asking, "one press, one modal");
+            assert_eq!(tab_ids(ws), [other], "only that tab closed");
+            assert!(!ws.panes.contains_key(&agent), "and its session ended");
+        });
+    }
+
+    /// The horizontal strip's X on a terminal tab asks the same way, and
+    /// resolves the tab even though the index could have moved.
+    #[gpui::test]
+    fn closing_a_terminal_tab_asks_first(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = drawn_space(cx);
+        let (first, first_pane, second) = cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let (first, first_pane) = open_terminal_tab(ws, window, cx);
+                let (second, _) = open_terminal_tab(ws, window, cx);
+                (first, first_pane, second)
+            })
+        });
+        draw(&mut cx);
+
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_tab(0, window, cx)));
+        draw(&mut cx);
+        cx.update(|window, cx| {
+            let asking = window.has_active_dialog(cx);
+            let ws = workspace.read(cx);
+            assert!(asking, "the X asks first");
+            assert_eq!(tab_ids(ws), [first, second], "nothing closed yet");
+        });
+
+        answer(&mut cx, "escape");
+        cx.update(|window, cx| {
+            let asking = window.has_active_dialog(cx);
+            let ws = workspace.read(cx);
+            assert!(!asking, "Esc closed the modal");
+            assert_eq!(tab_ids(ws), [first, second]);
+            assert!(ws.panes.contains_key(&first_pane), "the terminal stays");
+        });
+
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_tab(0, window, cx)));
+        answer(&mut cx, "enter");
+        cx.update(|window, cx| {
+            let asking = window.has_active_dialog(cx);
+            let ws = workspace.read(cx);
+            assert!(!asking, "one press, one modal");
+            assert_eq!(tab_ids(ws), [second], "only that tab closed");
+            assert!(!ws.panes.contains_key(&first_pane));
+        });
+    }
+
+    /// Closing a split pane asks: Esc keeps both panes and the layout, Enter
+    /// removes only that pane.
+    #[gpui::test]
+    fn closing_a_split_pane_asks_first(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = drawn_space(cx);
+        let (left, right) = cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                open_terminal_tab(ws, window, cx);
+                ws.split(SplitAxis::Horizontal, None, false, window, cx);
+                let right = ws.focused_pane().unwrap();
+                let left = ws
+                    .tab()
+                    .unwrap()
+                    .leaves()
+                    .into_iter()
+                    .find(|pane| *pane != right)
+                    .unwrap();
+                (left, right)
+            })
+        });
+        draw(&mut cx);
+        let before = cx.update(|window, cx| (workspace.read(cx).snapshot(cx), window.focused(cx)));
+
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.on_close_pane(&ClosePane, window, cx))
+        });
+        draw(&mut cx);
+        cx.update(|window, cx| {
+            let asking = window.has_active_dialog(cx);
+            let ws = workspace.read(cx);
+            assert!(asking, "the pane's close asks first");
+            assert_eq!(
+                ws.tab().unwrap().leaves(),
+                [left, right],
+                "nothing closed yet"
+            );
+        });
+
+        answer(&mut cx, "escape");
+        cx.update(|window, cx| {
+            let asking = window.has_active_dialog(cx);
+            let ws = workspace.read(cx);
+            assert!(!asking, "Esc closed the modal");
+            assert_eq!(ws.tab().unwrap().leaves(), [left, right], "both panes stay");
+            assert!(ws.panes.contains_key(&left) && ws.panes.contains_key(&right));
+            assert_eq!(ws.snapshot(cx), before.0, "the layout is as it was");
+            assert_eq!(window.focused(cx), before.1, "and so is the keyboard");
+        });
+
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.on_close_pane(&ClosePane, window, cx))
+        });
+        answer(&mut cx, "enter");
+        cx.update(|window, cx| {
+            let asking = window.has_active_dialog(cx);
+            let ws = workspace.read(cx);
+            assert!(!asking, "one press, one modal");
+            assert_eq!(
+                ws.tab().unwrap().leaves(),
+                [left],
+                "only the asked pane closed"
+            );
+            assert!(ws.panes.contains_key(&left));
+            assert!(!ws.panes.contains_key(&right));
+        });
+    }
+
+    /// S8: closes that are not the X stay as they are. A session or terminal
+    /// asking to close (the events call `close_pane`), a terminal that exited
+    /// (`close_pane_now`) and a tab never built close with no modal.
+    #[gpui::test]
+    fn a_close_that_is_not_the_x_still_closes_without_asking(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = drawn_space(cx);
+        let (left, right, unbuilt) = cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                open_terminal_tab(ws, window, cx);
+                ws.split(SplitAxis::Horizontal, None, false, window, cx);
+                let right = ws.focused_pane().unwrap();
+                let left = ws
+                    .tab()
+                    .unwrap()
+                    .leaves()
+                    .into_iter()
+                    .find(|pane| *pane != right)
+                    .unwrap();
+                // A tab that has not been built yet, after the one shown.
+                let unbuilt = ws.alloc_id();
+                ws.spaces[0].tabs.push(Tab {
+                    id: unbuilt,
+                    pinned: false,
+                    state: TabState::Unbuilt(SavedTab {
+                        stamps: Default::default(),
+                        layout: PaneTree::Leaf(SavedPane {
+                            kind: PaneKind::Terminal,
+                            cwd: std::env::temp_dir(),
+                            path: None,
+                            session: None,
+                            title: None,
+                            served: None,
+                            remote: None,
+                        }),
+                        pinned: false,
+                        focused: 0,
+                    }),
+                });
+                (left, right, unbuilt)
+            })
+        });
+        draw(&mut cx);
+
+        // An unbuilt tab closes with no modal.
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.close_tab_by_id(unbuilt, window, cx);
+                assert!(!window.has_active_dialog(cx), "an unbuilt tab asks nothing");
+                assert_eq!(ws.spaces[0].tabs.len(), 1, "and it closed");
+            })
+        });
+
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                assert!(!window.has_active_dialog(cx));
+                // `SessionEvent::CloseRequested` and `TerminalEvent::CloseRequested`.
+                ws.close_pane(right, window, cx);
+                assert!(
+                    !window.has_active_dialog(cx),
+                    "a session or terminal that asks to close is not asked again"
+                );
+                assert_eq!(ws.tab().unwrap().leaves(), [left]);
+                // `TerminalEvent::Exited`.
+                ws.close_pane_now(left, window, cx);
+                assert!(!window.has_active_dialog(cx), "an exit asks nothing");
+                assert!(!ws.panes.contains_key(&left));
+            })
+        });
+        assert!(
+            cx.update(|_, cx| workspace.read(cx).spaces[0].tabs.is_empty()),
+            "the pane and its tab closed with no modal"
+        );
+    }
+
+    /// S6: unsaved edits and a busy agent answer in the same modal, as they
+    /// did: Esc keeps everything, Enter closes once with no dialog left.
+    #[gpui::test]
+    fn unsaved_edits_and_busy_agents_keep_the_existing_close_dialog(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = drawn_space(cx);
+        let (dirty_tab, dirty) = cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let dirty = file_preview(ws, "notes.md", true, cx);
+                ws.push_pane_tab(dirty, window, cx);
+                let dirty_tab = ws.tab().unwrap().id;
+                open_terminal_tab(ws, window, cx);
+                let busy = busy_agent_pane(ws, cx);
+                ws.push_pane_tab(busy, window, cx);
+                (dirty_tab, dirty)
+            })
+        });
+        draw(&mut cx);
+
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.close_tab_by_id(dirty_tab, window, cx))
+        });
+        draw(&mut cx);
+        cx.update(|window, cx| {
+            let asking = window.has_active_dialog(cx);
+            let ws = workspace.read(cx);
+            assert!(asking, "an unsaved file still asks");
+            assert!(tab_ids(ws).contains(&dirty_tab));
+        });
+        answer(&mut cx, "escape");
+        cx.update(|window, cx| {
+            let asking = window.has_active_dialog(cx);
+            let ws = workspace.read(cx);
+            assert!(!asking);
+            assert!(tab_ids(ws).contains(&dirty_tab));
+            assert!(ws.panes.contains_key(&dirty), "Esc keeps the file");
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.close_tab_by_id(dirty_tab, window, cx))
+        });
+        answer(&mut cx, "enter");
+        cx.update(|window, cx| {
+            let asking = window.has_active_dialog(cx);
+            let ws = workspace.read(cx);
+            assert!(!asking, "no other dialog follows");
+            assert!(!tab_ids(ws).contains(&dirty_tab));
+            assert!(!ws.panes.contains_key(&dirty));
+        });
+
+        // The busy agent tab now has the keyboard: its pane close uses the
+        // same "Close anyway?" modal, and one Enter is enough.
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.on_close_pane(&ClosePane, window, cx))
+        });
+        draw(&mut cx);
+        cx.update(|window, cx| {
+            let asking = window.has_active_dialog(cx);
+            let ws = workspace.read(cx);
+            assert!(asking, "a working agent still asks");
+            assert!(ws.panes.values().any(|pane| pane.running));
+        });
+        answer(&mut cx, "escape");
+        cx.update(|window, cx| {
+            let asking = window.has_active_dialog(cx);
+            let ws = workspace.read(cx);
+            assert!(!asking);
+            assert!(ws.panes.values().any(|pane| pane.running), "Esc keeps it");
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.on_close_pane(&ClosePane, window, cx))
+        });
+        answer(&mut cx, "enter");
+        cx.update(|window, cx| {
+            let asking = window.has_active_dialog(cx);
+            let ws = workspace.read(cx);
+            assert!(!asking, "one answer closes it: no second dialog");
+            assert!(!ws.panes.values().any(|pane| pane.running));
+        });
     }
 }

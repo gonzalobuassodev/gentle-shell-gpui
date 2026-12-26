@@ -22,6 +22,7 @@ use crate::features::canvas::{CanvasEvent, CanvasView};
 use crate::features::docs::{DocsEvent, DocsView};
 use crate::features::explorer::{ExplorerEvent, ExplorerView};
 use crate::features::files::FileTreeView;
+use crate::features::github::{GithubEvent, GithubView};
 use crate::features::memory::{MemoryEvent, MemoryView};
 use crate::features::notices::{self, Notices};
 use crate::features::onboarding::{OnboardingEvent, OnboardingView, Probe};
@@ -38,8 +39,8 @@ use crate::features::tower::TowerView;
 use crate::features::usage::{UsageEvent, UsageView};
 use crate::features::welcome::{WelcomeEvent, WelcomeView};
 use crate::features::workspaces::{
-    self, Badge, LayoutPreset, LayoutProfiles, LayoutTool, SavedPane, SavedState, SavedTab,
-    SavedWorkspace, TabLayout, ToolPlacement,
+    self, Badge, LayoutPreset, LayoutProfiles, LayoutTool, MachineItem, SavedPane, SavedRemotePane,
+    SavedState, SavedTab, SavedWorkspace, TabLayout, ToolPlacement,
 };
 use crate::shared::language;
 use crate::shared::pane::{
@@ -478,6 +479,16 @@ struct Space {
     /// The id of the tab shown before the active one: closing the active tab
     /// goes back to it. Not saved; it only lives while the app runs.
     previous: Option<usize>,
+    /// Tabs whose saved remote terminals are attaching, by tab id: they stay
+    /// unbuilt until the attach answers ([`Workspace::ensure_tab_built`]).
+    pending_restores: std::collections::HashSet<usize>,
+    /// Tabs whose saved remote panes wait for a machine's session or
+    /// terminal listing before they can build, by tab id; retried when
+    /// `Remote` changes ([`Workspace::retry_waiting_restores`]).
+    waiting_restores: std::collections::HashSet<usize>,
+    /// Keeps the `Remote` observer that retries `waiting_restores` alive
+    /// while this space has its first waiting tab.
+    restore_watch: Option<Subscription>,
     /// The badge's chosen icon and color.
     badge: Badge,
     /// Whether this workspace's sessions are visible in the sidebar.
@@ -495,6 +506,9 @@ impl Space {
             tabs: Vec::new(),
             active: 0,
             previous: None,
+            pending_restores: std::collections::HashSet::new(),
+            waiting_restores: std::collections::HashSet::new(),
+            restore_watch: None,
             badge: Badge::default(),
             sidebar_expanded: true,
             project_group: None,
@@ -638,6 +652,8 @@ pub struct Workspace {
         Entity<crate::features::agents_dock::AgentsDock>,
         Subscription,
     )>,
+    sidebar_github_active: bool,
+    sidebar_github: Option<(Entity<GithubView>, Subscription)>,
     sidebar_history_active: bool,
     sidebar_history: Option<(
         crate::features::git::Folder,
@@ -670,6 +686,8 @@ pub struct Workspace {
     /// or sidebar row) so the text field draws there.
     workspace_rename: Option<WorkspaceRename>,
     tab_selection: Option<TabSelection>,
+    /// The close waiting on the remote-close prompt, with where it came from.
+    pending_close: Option<remote_close::PendingClose>,
     tab_search: Entity<InputState>,
     save_task: Option<Task<()>>,
     /// Re-reads every pane's title and busy state once a second (non-agent
@@ -724,10 +742,6 @@ pub struct Workspace {
     /// show it instead of its own folder there while its focus is on that
     /// machine, until it closes or another folder is picked.
     tab_remote_roots: HashMap<usize, crate::features::git::Folder>,
-    /// The folders of other machines the sidebar shows closed, their
-    /// machine's key then the folder's (`remote_machines::Folder::key`):
-    /// open by default, and kept for as long as the app runs.
-    remote_closed: std::collections::HashSet<String>,
     /// The which-key panel for a sequence GPUI holds pending (`gg`); the
     /// leader and pane mode draw their own.
     which_key: Option<which_key::WhichKey>,
@@ -812,6 +826,9 @@ impl Workspace {
                     tabs: Vec::new(),
                     active: 0,
                     previous: None,
+                    pending_restores: std::collections::HashSet::new(),
+                    waiting_restores: std::collections::HashSet::new(),
+                    restore_watch: None,
                     badge: w.badge,
                     sidebar_expanded: w.sidebar_expanded,
                     project_group: w.project_group,
@@ -930,6 +947,8 @@ impl Workspace {
             sidebar_memory: None,
             sidebar_agents_active: presentation.dock == LayoutTool::Agents,
             sidebar_agents: None,
+            sidebar_github_active: presentation.dock == LayoutTool::Github,
+            sidebar_github: None,
             sidebar_history_active: presentation.dock == LayoutTool::History,
             sidebar_history: None,
             history_choices: Vec::new(),
@@ -951,6 +970,7 @@ impl Workspace {
             open_menu: None,
             workspace_rename: None,
             tab_selection: None,
+            pending_close: None,
             tab_search,
             save_task: None,
             notices: cx.new(|_| Notices::default()),
@@ -970,7 +990,6 @@ impl Workspace {
             leader: None,
             selected_machine: None,
             tab_remote_roots: HashMap::new(),
-            remote_closed: Default::default(),
             which_key: None,
             tab_list: sidebars::TabList::new(cx),
             closed: Vec::new(),
@@ -1211,6 +1230,8 @@ impl Workspace {
             self.ensure_sidebar_history(self.history_folder(cx), window, cx);
         } else if self.sidebar_agents_active {
             self.ensure_sidebar_agents(window, cx);
+        } else if self.sidebar_github_active {
+            self.ensure_sidebar_github(window, cx);
         }
         cx.notify();
     }
