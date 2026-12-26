@@ -82,9 +82,6 @@ const BAD_CODE: &str = "The pairing code is wrong, expired or already used. Crea
 const NO_DIR: &str = "This system has no data folder for the machine list.";
 const GONE: &str = "This machine is no longer in the list of machines.";
 const OPEN: &str = "This session is already open in a tab.";
-/// Why nothing can be asked of a machine: it isn't connected right now, and
-/// what was asked of it is lost with its connection.
-pub const NOT_CONNECTED: &str = "That machine isn't connected right now.";
 
 /// What a machine's folder holds, from `browse`: its absolute path (`/`
 /// between parts) and entries; why not, otherwise.
