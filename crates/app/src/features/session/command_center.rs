@@ -260,7 +260,7 @@ pub(crate) enum NotTaken {
     OneWaits,
     /// Its machine is out of reach.
     Away,
-    /// Its agent stopped or couldn't start.
+    /// Its agent stopped or couldn't start, or the session closed.
     Stopped,
 }
 

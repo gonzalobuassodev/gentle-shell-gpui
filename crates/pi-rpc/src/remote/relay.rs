@@ -281,7 +281,8 @@
 //!   staying attached to nothing), and when the host stops. A session a client
 //!   closed says [`SESSION_CLOSED`]: an expected end, which a client takes as
 //!   one instead of attaching again. Clients that don't know a reason treat it
-//!   as before, attaching again after a snapshot. When the backend
+//!   as before, attaching again after a snapshot. After a `restart` whose new
+//!   agent could not start, `error` says why. When the backend
 //!   stopped, it may also carry `exitCode` (number, left out when unknown) and
 //!   `stderr` (the last lines it wrote to stderr, left out when empty and sent
 //!   only to clients that may run programs here).
