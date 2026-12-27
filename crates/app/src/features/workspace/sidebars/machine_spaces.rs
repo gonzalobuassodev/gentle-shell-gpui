@@ -3322,6 +3322,187 @@ mod tests {
         assert_ne!(first, second);
     }
 
+    /// A machine workspace `/srv/app` holding `shell` (listed at
+    /// `/srv/app/src`), with a second relay shell `split` split beside it in
+    /// the same tab (`before` puts it first in reading order). `split` is not
+    /// listed by the machine yet. Returns the tab id and the relay peers,
+    /// which the caller keeps alive.
+    #[allow(clippy::type_complexity)]
+    fn split_relay_shells(
+        cx: &mut TestAppContext,
+        name: &str,
+        before: bool,
+    ) -> (
+        Entity<Workspace>,
+        VisualTestContext,
+        SavedMachine,
+        Scratch,
+        usize,
+        Connection,
+        Connection,
+        Connection,
+    ) {
+        use crate::shared::pane::SplitAxis;
+        use remote::TestTerminalConnections;
+        use serde_json::json;
+
+        let (workspace, mut cx, saved, scratch, _received) =
+            served_with(cx, name, Vec::new(), true);
+        let mut hello = pi_rpc::remote::plain::hello();
+        hello["terminalSessions"] = true.into();
+        let (desktop, shell_peer) = relay_pair();
+        cx.update(|window, cx| {
+            remote::set_terminal_list(&saved.fingerprint, shells(&[("shell", "/srv/app/src")]), cx);
+            cx.set_global(TestTerminalConnections::default());
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/srv/app", cx);
+                ws.show_relay_terminal(
+                    saved.fingerprint.clone(),
+                    "box · shell".into(),
+                    remote::RelayTerminal::for_test(desktop, "shell"),
+                    None,
+                    window,
+                    cx,
+                );
+            });
+        });
+        let (second_desktop, second_relay) = relay_pair();
+        let (lister, lister_peer) = relay_pair();
+        cx.update(|_, cx| {
+            let mut queue = TestTerminalConnections::default();
+            queue.0.push_back((second_desktop, hello.clone()));
+            queue.0.push_back((lister, hello));
+            cx.set_global(queue);
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.split(SplitAxis::Horizontal, None, before, window, cx)
+            });
+        });
+        let open = next_record(&mut cx, &second_relay);
+        assert_eq!(open["type"], "terminal_open");
+        assert_eq!(open["cwd"], "/srv/app/src");
+        second_relay
+            .send(&json!({"type":"terminal_opened", "id": open["id"], "terminal":"split"}))
+            .unwrap();
+        redraw_until(&mut cx, |cx| {
+            workspace.read_with(cx, |ws, cx| {
+                ws.relay_terminal_pane(&saved.fingerprint, "split", cx)
+                    .is_some()
+            })
+        });
+        let tab_id = workspace.read_with(&cx, |ws, _| ws.tab().unwrap().id);
+        (
+            workspace,
+            cx,
+            saved,
+            scratch,
+            tab_id,
+            shell_peer,
+            second_relay,
+            lister_peer,
+        )
+    }
+
+    /// A split tab of two relay shells groups inside its machine workspace
+    /// even when its panes' listed folders resolve to different containers:
+    /// one tab row with both panes nested, not two separate entries.
+    #[gpui_kit::test]
+    fn a_split_remote_terminal_tab_groups_across_listed_containers(cx: &mut TestAppContext) {
+        fn leaked(text: String) -> &'static str {
+            Box::leak(text.into_boxed_str())
+        }
+
+        cx.executor().allow_parking();
+        let (_workspace, mut cx, saved, _scratch, tab_id, _shell_peer, _split_peer, _lister_peer) =
+            split_relay_shells(cx, "split-different-containers", false);
+        cx.update(|_, cx| {
+            remote::set_terminal_list(
+                &saved.fingerprint,
+                shells(&[("shell", "/srv/app/src"), ("split", "/srv/other")]),
+                cx,
+            )
+        });
+        draw(&mut cx);
+        assert!(
+            drawn_inside(
+                &mut cx,
+                "sidebar-tab-0-0",
+                "machine-workspace-terminal-0-0-0"
+            ),
+            "the tab row lists inside its machine workspace"
+        );
+        for (index, selector) in [
+            (0, leaked(format!("sidebar-split-{tab_id}-0"))),
+            (1, leaked(format!("sidebar-split-{tab_id}-1"))),
+        ] {
+            assert!(
+                drawn_inside(&mut cx, selector, "machine-workspace-terminal-0-0-0"),
+                "pane {index} nests under the tab row inside its machine workspace"
+            );
+        }
+        assert!(
+            cx.debug_bounds("machine-workspace-terminal-0-0-1")
+                .is_none(),
+            "the split lists once in its machine workspace"
+        );
+        assert!(
+            cx.debug_bounds("open-relay-terminal").is_none(),
+            "the split's terminals are not sibling terminal rows"
+        );
+    }
+
+    /// A relay terminal opened through `open_terminal_at` (splitting a remote
+    /// terminal) lists under its machine workspace before the machine lists
+    /// its folder, even when the new pane comes first in the tab.
+    #[gpui_kit::test]
+    fn a_split_opened_relay_terminal_lists_under_its_machine_workspace_at_once(
+        cx: &mut TestAppContext,
+    ) {
+        fn leaked(text: String) -> &'static str {
+            Box::leak(text.into_boxed_str())
+        }
+
+        cx.executor().allow_parking();
+        let (_workspace, mut cx, _saved, _scratch, tab_id, _shell_peer, _split_peer, _lister_peer) =
+            split_relay_shells(cx, "split-opened-in-workspace", true);
+        draw(&mut cx);
+        assert!(
+            drawn_inside(
+                &mut cx,
+                "sidebar-tab-0-0",
+                "machine-workspace-terminal-0-0-0"
+            ),
+            "the tab row lists inside its machine workspace before the listing arrives"
+        );
+        for (index, selector) in [
+            (0, leaked(format!("sidebar-split-{tab_id}-0"))),
+            (1, leaked(format!("sidebar-split-{tab_id}-1"))),
+        ] {
+            assert!(
+                drawn_inside(&mut cx, selector, "machine-workspace-terminal-0-0-0"),
+                "pane {index} nests under the tab row inside its machine workspace"
+            );
+        }
+        assert!(
+            cx.debug_bounds("machine-workspace-count-0-0-1").is_some(),
+            "the split counts once in its machine workspace"
+        );
+        assert!(
+            cx.debug_bounds("machine-workspace-count-0-0-2").is_none(),
+            "the split's two terminals do not count as two"
+        );
+        assert!(
+            cx.debug_bounds("machine-workspace-terminal-0-0-1")
+                .is_none(),
+            "the split lists once in its machine workspace"
+        );
+        assert!(
+            cx.debug_bounds("open-relay-terminal").is_none(),
+            "the split's terminals are not sibling terminal rows"
+        );
+    }
+
     /// Drag the row `from` and drop it on the row `onto`, as a person does.
     fn drag(cx: &mut VisualTestContext, from: &'static str, onto: &'static str) {
         use gpui_kit::{Modifiers, MouseButton, point, px};

@@ -1024,6 +1024,7 @@ impl Workspace {
             return;
         };
         let machine = target.0.fingerprint.clone();
+        let opened_in = cwd.clone();
         let title: SharedString = format!(
             "{} · {}",
             target.0.name,
@@ -1036,6 +1037,23 @@ impl Workspace {
             let result = remote::start_terminal(target, start, unavailable, cx).await;
             let _ = this.update_in(cx, |this, window, cx| match result {
                 Ok(connection) => {
+                    // Where it lists (under a machine workspace holding it)
+                    // until its machine lists it.
+                    let alive: Vec<(String, String)> = this
+                        .panes
+                        .values()
+                        .filter_map(|entry| {
+                            let view = entry.terminal_view()?.read(cx);
+                            let (machine, id) = view.relay_terminal()?;
+                            Some((machine.to_owned(), id.to_owned()))
+                        })
+                        .collect();
+                    this.machine_spaces.opened(
+                        &machine,
+                        connection.id(),
+                        &opened_in,
+                        |machine, id| alive.iter().any(|(m, i)| m == machine && i == id),
+                    );
                     remote::refresh_terminals(&machine, cx);
                     this.show_relay_terminal_placed(machine, title, connection, place, window, cx);
                 }
