@@ -2,6 +2,7 @@
 //! session through `save_file`, and the host path comes back to attach.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -127,6 +128,382 @@ fn prompt_request(played: &Played) -> &Value {
         .rev()
         .find(|message| message["type"] == "request" && message["command"]["type"] == "prompt")
         .expect("a prompt request reached the host")
+}
+
+/// The `kind` requests that reached the host.
+fn requests<'a>(played: &'a Played, kind: &str) -> Vec<&'a Value> {
+    let of_kind =
+        |message: &&Value| message["type"] == "request" && message["command"]["type"] == kind;
+    played.sent.iter().filter(of_kind).collect()
+}
+
+/// Drop a new file called `name` on the tab, whose host keeps its upload
+/// unanswered: that request.
+fn start_upload(
+    dir: &std::path::Path,
+    name: &str,
+    view: &Entity<SessionView>,
+    played: &mut Played,
+    cx: &mut VisualTestContext,
+) -> Value {
+    let path = dir.join(name);
+    std::fs::write(&path, b"remote bytes").unwrap();
+    view.update_in(cx, |view, window, cx| {
+        view.attach_paths(vec![path], window, cx)
+    });
+    play_until_uploading(name, view, played, cx)
+}
+
+fn play_until_uploading(
+    name: &str,
+    view: &Entity<SessionView>,
+    played: &mut Played,
+    cx: &mut VisualTestContext,
+) -> Value {
+    let asked = |played: &Played| {
+        let uploads = requests(played, "save_file");
+        let named = uploads.iter().find(|m| m["command"]["name"] == name);
+        named.map(|message| (*message).clone())
+    };
+    played.play(view, cx, &unanswered_uploads, |played, _| {
+        asked(played).is_some()
+    });
+    asked(played).unwrap()
+}
+
+/// [`answer_requests`], but for the uploads.
+fn unanswered_uploads(message: &Value) -> Vec<Value> {
+    match message["command"]["type"] == "save_file" {
+        true => Vec::new(),
+        false => answer_requests(HOST_PATH, message),
+    }
+}
+
+/// The host saved the file of `upload` at [`HOST_PATH`], or refused it; until
+/// the tab says so with a tile or a warning more.
+fn answer_upload(
+    upload: &Value,
+    error: Option<&str>,
+    view: &Entity<SessionView>,
+    played: &mut Played,
+    cx: &mut VisualTestContext,
+) {
+    let told = |view: &Entity<SessionView>, cx: &mut VisualTestContext| {
+        warnings(cx) + view.read_with(cx, |view, _| view.files.len())
+    };
+    let before = told(view, cx);
+    let answer = relay_response(upload, "save_file", json!({"path": HOST_PATH}), error);
+    played.session.deliver(&answer);
+    let of = view.clone();
+    played.play(view, cx, &unanswered_uploads, move |_, cx| {
+        told(&of, cx) > before
+    });
+}
+
+/// Enter while a dropped file uploads sends nothing, keeps what is written
+/// and says why; once it ends, refused or attached, the message goes.
+#[gpui::test]
+fn enter_while_a_file_uploads_sends_nothing(cx: &mut TestAppContext) {
+    let dir = temp_dir("enter");
+    let (view, cx) = remote_tab(dir.clone(), cx);
+    let mut played = Played::attach(&view, cx);
+    type_text(&view, cx, "look");
+    for (name, error) in [("one.txt", Some("the disk is full")), ("two.txt", None)] {
+        let upload = start_upload(&dir, name, &view, &mut played, cx);
+        let told = warnings(cx);
+        press_enter(&view, cx);
+        played.play(&view, cx, &unanswered_uploads, |_, _| true);
+        assert_eq!(warnings(cx), told + 1, "it says why");
+        assert_eq!(composer_text(&view, cx), "look");
+        assert!(requests(&played, "prompt").is_empty(), "nothing was sent");
+        answer_upload(&upload, error, &view, &mut played, cx);
+    }
+    press_enter(&view, cx);
+    played.play(&view, cx, &unanswered_uploads, |played, _| {
+        !requests(played, "prompt").is_empty()
+    });
+    assert_eq!(
+        prompt_request(&played)["command"]["message"],
+        format!("look\n\nAttached files:\n- {HOST_PATH} (on studio)")
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A file dropped right after Enter, while the attached ones are looked for,
+/// holds the message too.
+#[gpui::test]
+fn a_file_dropped_before_the_message_left_holds_it(cx: &mut TestAppContext) {
+    let dir = temp_dir("right-after");
+    let (view, cx) = remote_tab(dir.clone(), cx);
+    let mut played = Played::attach(&view, cx);
+    let upload = start_upload(&dir, "one.txt", &view, &mut played, cx);
+    answer_upload(&upload, None, &view, &mut played, cx);
+    type_text(&view, cx, "look");
+    let late = dir.join("two.txt");
+    std::fs::write(&late, b"late").unwrap();
+    view.update_in(cx, |view, window, cx| {
+        view.submit(window, cx);
+        view.attach_paths(vec![late], window, cx);
+    });
+    play_until_uploading("two.txt", &view, &mut played, cx);
+    assert!(requests(&played, "prompt").is_empty(), "nothing was sent");
+    assert_eq!(composer_text(&view, cx), "look");
+    assert_eq!(warnings(cx), 1, "it says why");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A file dropped while the session attaches: its host answers before the
+/// snapshot.
+#[gpui::test]
+fn an_upload_answered_before_the_snapshot_attaches(cx: &mut TestAppContext) {
+    let dir = temp_dir("early");
+    let report = dir.join("report.pdf");
+    std::fs::write(&report, b"remote bytes").unwrap();
+    let (view, cx) = remote_tab(dir.clone(), cx);
+    let mut played = Played::attach(&view, cx);
+    view.update_in(cx, |view, window, cx| {
+        view.attach_paths(vec![report], window, cx)
+    });
+    let of = view.clone();
+    let no_snapshot = |message: &Value| match message["type"] == "attach" {
+        true => Vec::new(),
+        false => answer_requests(HOST_PATH, message),
+    };
+    played.play(&view, cx, &no_snapshot, move |_, cx| {
+        of.read_with(cx, |view, _| view.files.len() == 1)
+    });
+    assert_eq!(warnings(cx), 0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A connection that ends takes its uploads with it, and says so.
+#[gpui::test]
+fn a_connection_that_ends_refuses_the_file(cx: &mut TestAppContext) {
+    let dir = temp_dir("lost");
+    let (view, cx) = remote_tab(dir.clone(), cx);
+    let mut played = Played::attach(&view, cx);
+    start_upload(&dir, "one.txt", &view, &mut played, cx);
+    played.session.lost();
+    played.play(&view, cx, &unanswered_uploads, |_, cx| warnings(cx) == 1);
+    view.read_with(cx, |view, _| {
+        assert!(view.files.is_empty());
+        assert!(view.uploading.is_empty(), "Enter isn't held any more");
+    });
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The composer takes the keyboard when a file is dropped, not from where the
+/// person went while it uploaded.
+#[gpui::test]
+fn an_upload_that_ends_takes_no_keyboard(cx: &mut TestAppContext) {
+    let dir = temp_dir("keyboard");
+    let (view, cx) = remote_tab(dir.clone(), cx);
+    let mut played = Played::attach(&view, cx);
+    let elsewhere = cx.update(|window, cx| {
+        let elsewhere = cx.focus_handle();
+        window.focus(&elsewhere, cx);
+        elsewhere
+    });
+    let upload = start_upload(&dir, "one.txt", &view, &mut played, cx);
+    view.update_in(cx, |view, window, cx| {
+        let composer = gpui_kit::Focusable::focus_handle(view.composer.read(cx), cx);
+        assert!(composer.is_focused(window), "taken as it is dropped");
+        window.focus(&elsewhere, cx);
+    });
+    answer_upload(&upload, None, &view, &mut played, cx);
+    cx.update(|window, _| assert!(elsewhere.is_focused(window)));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A file of the conversation the tab left isn't the next one's, and the
+/// person hears it.
+#[gpui::test]
+fn a_tab_on_another_conversation_does_not_get_the_file(cx: &mut TestAppContext) {
+    let dir = temp_dir("moved-on");
+    let (view, cx) = remote_tab(dir.clone(), cx);
+    let mut played = Played::attach(&view, cx);
+    let upload = start_upload(&dir, "one.txt", &view, &mut played, cx);
+    view.update(cx, |view, cx| {
+        view.replace_session(json!({"type": "new_session"}), cx)
+    });
+    answer_upload(&upload, None, &view, &mut played, cx);
+    assert!(view.read_with(cx, |view, _| view.files.is_empty()));
+    assert_eq!(warnings(cx), 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Nor the images dropped with it.
+#[gpui::test]
+fn a_tab_on_another_conversation_does_not_get_the_images_of_the_drop(cx: &mut TestAppContext) {
+    let dir = temp_dir("moved-on-image");
+    let (shot, notes) = (dir.join("shot.png"), dir.join("one.txt"));
+    std::fs::write(&shot, PNG).unwrap();
+    std::fs::write(&notes, b"notes").unwrap();
+    let (view, cx) = remote_tab(dir.clone(), cx);
+    let mut played = Played::attach(&view, cx);
+    view.update_in(cx, |view, window, cx| {
+        view.attach_paths(vec![shot, notes], window, cx)
+    });
+    let upload = play_until_uploading("one.txt", &view, &mut played, cx);
+    view.update(cx, |view, cx| {
+        view.replace_session(json!({"type": "new_session"}), cx)
+    });
+    answer_upload(&upload, None, &view, &mut played, cx);
+    view.read_with(cx, |view, _| {
+        assert!(view.attachments.is_empty() && view.files.is_empty());
+    });
+    assert_eq!(composer_text(&view, cx), "");
+    assert_eq!(warnings(cx), 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A new conversation doesn't wait for the files of the one the tab left, and
+/// the end of those doesn't let it send without its own.
+#[gpui::test]
+fn a_new_conversation_waits_only_for_its_own_uploads(cx: &mut TestAppContext) {
+    let dir = temp_dir("own-uploads");
+    let (view, cx) = remote_tab(dir.clone(), cx);
+    let mut played = Played::attach(&view, cx);
+    let old = start_upload(&dir, "old.txt", &view, &mut played, cx);
+    view.update(cx, |view, cx| {
+        view.replace_session(json!({"type": "new_session"}), cx)
+    });
+    played.play(&view, cx, &unanswered_uploads, |played, _| {
+        !requests(played, "new_session").is_empty()
+    });
+    let switch = requests(&played, "new_session")[0].clone();
+    let answer = relay_response(&switch, "new_session", json!({"cancelled": false}), None);
+    played.session.deliver(&answer);
+    played.play(&view, cx, &unanswered_uploads, |_, _| true);
+
+    type_text(&view, cx, "look");
+    press_enter(&view, cx);
+    assert_eq!(warnings(cx), 0, "nothing holds it");
+    played.play(&view, cx, &unanswered_uploads, |played, _| {
+        requests(played, "prompt")
+            .iter()
+            .any(|sent| sent["command"]["message"] == "look")
+    });
+
+    let new = start_upload(&dir, "new.txt", &view, &mut played, cx);
+    answer_upload(&old, None, &view, &mut played, cx);
+    type_text(&view, cx, "and this");
+    let told = warnings(cx);
+    press_enter(&view, cx);
+    assert_eq!(warnings(cx), told + 1, "its own still uploads");
+    assert_eq!(composer_text(&view, cx), "and this");
+    answer_upload(&new, None, &view, &mut played, cx);
+    assert_eq!(view.read_with(cx, |view, _| view.files.len()), 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A host that never answers holds Enter for two minutes a file, no more;
+/// what it answers later is no one's.
+#[gpui::test]
+fn a_host_that_never_answers_refuses_the_file(cx: &mut TestAppContext) {
+    let dir = temp_dir("silent");
+    let (view, cx) = remote_tab(dir.clone(), cx);
+    let mut played = Played::attach(&view, cx);
+    let upload = start_upload(&dir, "one.txt", &view, &mut played, cx);
+    cx.executor().advance_clock(Duration::from_secs(119));
+    cx.run_until_parked();
+    assert_eq!(warnings(cx), 0);
+    type_text(&view, cx, "look");
+    press_enter(&view, cx);
+    assert_eq!(warnings(cx), 1, "it still uploads");
+
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    assert_eq!(warnings(cx), 2, "the file is refused");
+    let late = relay_response(&upload, "save_file", json!({"path": HOST_PATH}), None);
+    played.session.deliver(&late);
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |view, _| view.files.is_empty()));
+    press_enter(&view, cx);
+    played.play(&view, cx, &unanswered_uploads, |played, _| {
+        !requests(played, "prompt").is_empty()
+    });
+    assert_eq!(prompt_request(&played)["command"]["message"], "look");
+    assert_eq!(warnings(cx), 2);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Each file of a drop is read when its turn to upload comes, so they don't
+/// all wait in memory.
+#[gpui::test]
+fn a_file_is_read_when_its_turn_comes(cx: &mut TestAppContext) {
+    let dir = temp_dir("turns");
+    let paths = [dir.join("one.txt"), dir.join("two.txt")];
+    for path in &paths {
+        std::fs::write(path, b"at first").unwrap();
+    }
+    let (view, cx) = remote_tab(dir.clone(), cx);
+    let mut played = Played::attach(&view, cx);
+    view.update_in(cx, |view, window, cx| {
+        view.attach_paths(paths.to_vec(), window, cx)
+    });
+    let first = play_until_uploading("one.txt", &view, &mut played, cx);
+    std::fs::write(&paths[1], b"by its turn").unwrap();
+    let answer = relay_response(&first, "save_file", json!({"path": "/up/1/one.txt"}), None);
+    played.session.deliver(&answer);
+    let second = play_until_uploading("two.txt", &view, &mut played, cx);
+    assert_eq!(second["command"]["data"], STANDARD.encode(b"by its turn"));
+    answer_upload(&second, None, &view, &mut played, cx);
+    let names = view.read_with(cx, |view, _| {
+        let names = view.files.iter().map(|file| file.name.clone());
+        names.collect::<Vec<_>>()
+    });
+    assert_eq!(names, ["one.txt", "two.txt"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A tab closed while its file uploads lets go of its session, and what the
+/// host answers then breaks nothing.
+#[gpui::test]
+fn a_tab_closed_while_a_file_uploads_lets_go_of_its_session(cx: &mut TestAppContext) {
+    let dir = temp_dir("closed");
+    let (view, cx) = remote_tab(dir.clone(), cx);
+    let mut played = Played::attach(&view, cx);
+    let upload = start_upload(&dir, "one.txt", &view, &mut played, cx);
+    drop(view);
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+    assert_eq!(
+        Arc::strong_count(&played.session),
+        1,
+        "only the test has it"
+    );
+    let answer = relay_response(&upload, "save_file", json!({"path": HOST_PATH}), None);
+    played.session.deliver(&answer);
+    cx.run_until_parked();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A path or a machine with a placeholder in its name is shown as it is.
+#[gpui::test]
+fn placeholders_in_names_are_text(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        let file = attachments::AttachedFile {
+            name: "{machine}.txt".into(),
+            path: "/srv/{size}/{machine}.txt".into(),
+            canonical: "/srv/{size}/{machine}.txt".into(),
+            bytes: 12,
+            remote: Some("{path} studio".into()),
+        };
+        assert_eq!(
+            attachments::attachment_tip(&file, cx),
+            "/srv/{size}/{machine}.txt (12 B) · on {path} studio"
+        );
+        let failed = RemoteError::Failed {
+            name: "{error}.txt".into(),
+            error: "no {name}".into(),
+        };
+        assert_eq!(
+            failed.warning(cx, "{error}"),
+            "Could not upload {error}.txt to {error}: no {name}."
+        );
+    });
 }
 
 /// S1, S3, S6, S9: a file dropped on a remote tab is sent as `save_file`
